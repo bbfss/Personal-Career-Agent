@@ -809,33 +809,76 @@ def test_assistant_read_only(client, monkeypatch):
 
 
 def test_assistant_business_queries(client, monkeypatch):
+    from datetime import date
+
     cid = client.post("/api/inbound", json={"name": "小林", "text": "请联系我"}).json()["contact_id"]
+    client.state.ws.update_client(cid, {"next_followup": date.today().isoformat()})
     store = client.state.store
     store.create_handoff(cid, "需要确认")
-    store.create_proposal(dict(run_id=1, persona_id="a", persona_version="v1", category="feedback",
-                               target="wiki_fact", title="更新流程", rationale="说明", signature="p1"))
+    store.add_system_alert(
+        "usage_gap",
+        "knowledge",
+        "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+        detail="请在知识库补充说明文档",
+        contact_id=cid,
+    )
+    store.add_system_alert(
+        "usage_gap",
+        "knowledge",
+        "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+        detail="请在知识库补充说明文档",
+        contact_id=cid,
+    )
+    created = client.post(
+        "/api/wiki/doc",
+        json={"title": "售后服务规范", "category": "", "body": "7 天无理由", "agent_access": True},
+    )
+    assert created.status_code == 200, created.text
+    private_created = client.post(
+        "/api/wiki/doc",
+        json={"title": "内部底价", "category": "", "body": "绝密", "agent_access": False},
+    )
+    assert private_created.status_code == 200, private_created.text
+
     monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
     monkeypatch.setenv("LLM_MODEL", "fake")
     client.state.ws.wiki_path("内部.md").write_text("---\nagent_access: false\n---\n仅内部", encoding="utf-8")
     queries = [
-        ("get_customer", {"id": cid}), ("list_attention", {}), ("stats", {}),
-        ("list_proposals", {"kind": "knowledge"}), ("search_wiki", {"query": "入职流程"}),
-        ("read_wiki", {"path": "入职流程.md"}), ("read_wiki", {"path": "内部.md"}),
+        ("get_customer", {"id": cid}),
+        ("list_attention", {}),
+        ("stats", {}),
+        ("list_system_alerts", {"category": "usage_gap"}),
+        ("list_wiki_changes", {"limit": "10"}),
+        ("search_wiki", {"query": "入职流程"}),
+        ("read_wiki", {"path": "入职流程.md"}),
+        ("read_wiki", {"path": "内部.md"}),
+        ("list_proposals", {"kind": "knowledge"}),
     ]
 
-    def chat(messages, **kwargs):
+    def chat(messages, tools=None, **kwargs):
+        if tools:
+            names = [t["function"]["name"] for t in tools]
+            assert "list_proposals" not in names
+            assert {"list_system_alerts", "list_wiki_changes"} <= set(names)
         if messages[-1]["role"] == "user":
             return {"role": "assistant", "tool_calls": [
                 {"id": name, "function": {"name": name, "arguments": json.dumps(args)}} for name, args in queries]}
-        profile, attention, stats, proposals, hits, docs, private = [
+        profile, attention, stats, alerts, changes, hits, docs, private, proposals_err = [
             json.loads(m["content"]) for m in messages if m["role"] == "tool"]
         assert private == {"error": "文档不存在"}
+        assert "只读" in proposals_err["error"]
         assert profile["items"][0]["messages"][-1]["text"] == "请联系我"
-        assert any(row["id"] == cid and "需要确认" in row["reasons"] for row in attention["items"])
+        att_row = next(row for row in attention["items"] if row["id"] == cid)
+        assert "需要确认" in att_row["reasons"]
+        assert any("今日" in r for r in att_row["reasons"])
         assert stats["new_today"] == stats["new_this_week"] == 1
         for group in ("status", "agent", "channel", "stage"):
             assert sum(stats[group].values()) == stats["total"]
-        assert proposals["items"][0]["title"] == "更新流程"
+        assert alerts["total_events"] == 2 and alerts["grouped_count"] == 1
+        assert alerts["items"][0]["count"] == 2
+        assert alerts["items"][0]["contacts"] == ["小林"]
+        assert any(c["title"] == "售后服务规范" and c["action"] == "create" for c in changes["items"])
+        assert not any(c["title"] == "内部底价" for c in changes["items"])
         assert isinstance(docs, list), docs
         assert any(hit["path"] == docs[0]["path"] for hit in hits)
         assert "入职流程" in docs[0]["body"]
@@ -843,10 +886,77 @@ def test_assistant_business_queries(client, monkeypatch):
 
     monkeypatch.setattr(llm, "chat", chat)
     res = client.post("/api/assistant/messages", json={"text": "查询今日情况"}).json()["assistant"]
-    assert len(res["steps"]) == 6
+    assert len(res["steps"]) == 7
     assert not any(ref["id"] == "内部.md" for ref in res["refs"])
     assert [ref["id"] for ref in res["refs"]].count("入职流程.md") == 1
     assert store.conversation(cid)["unread"] == 1
+
+
+def test_assistant_general_prompt_and_empty_catalog_alert_flow(client, monkeypatch):
+    import re
+    from core import agent_loop, assistant
+
+    industry = re.compile("骑手|招聘|客服|站长|站点|车辆|电动车|岗位|面试|入职|求职|押金|健康证|跑单|美团|饿了么")
+    # 通用预设下助理提示词与工具清单不得硬编码任何特定行业术语
+    client.state.ws.root.joinpath("workspace.yaml").write_text("name: 悦动健身\ndescription: 连锁健身门店\npreset: general\n", encoding="utf-8")
+    from core.tools import ToolContext
+    gen_ctx = ToolContext(client.state.ws, client.state.store, plugins=client.state.plugins)
+    prompt_text = assistant.build_system_prompt(gen_ctx, "工作台", today="2026-12-19")
+    assert not industry.findall(prompt_text)
+    assert not industry.findall(json.dumps(assistant.TOOLS, ensure_ascii=False))
+    assert "使用与资料缺口" in prompt_text and "技术支持" in prompt_text
+
+    # 切回骑手预设，清空岗位目录并验证：1) search_wiki(category="jobs") 触发空库早停；2) 写入 usage_gap 告警箱
+    client.state.ws.root.joinpath("workspace.yaml").write_text("name: 招聘测试\ndescription: ''\npreset: rider\n", encoding="utf-8")
+    for jf in client.state.ws.jobs_dir.glob("*.md"):
+        jf.unlink()
+
+    cid = client.post("/api/inbound", json={"name": "陈明", "text": "明天两点过去办入职行吗"}).json()["contact_id"]
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    seen_messages = []
+
+    def chat(messages, tools=None, **kwargs):
+        seen_messages.append(messages)
+        if len(seen_messages) == 1:
+            return {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "function": {"name": "search_wiki", "arguments": '{"query": "杭州 入职 站点", "category": "jobs"}'}}
+            ]}
+        assert any("对应业务资料目录当前为空" in str(m.get("content", "")) for m in messages if m.get("role") == "system")
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c2", "function": {"name": "send_message", "arguments": json.dumps(
+                {"messages": [{"text": "名字记下了，具体时间我帮你核实一下"}], "continuing": False}, ensure_ascii=False
+            )}}
+        ]}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    from core.channels_adapter import WebChannel
+    run_ctx = ToolContext(
+        client.state.ws,
+        client.state.store,
+        {"web": WebChannel(client.state.store, client.state.ws, {"bubble_delay": 0})},
+        cid,
+        "agent",
+        {"bubble_delay": 0},
+        client.state.plugins,
+    )
+    res = agent_loop.run_turn(run_ctx, cid)
+    assert res["ok"] is True
+    assert len(seen_messages) == 2
+    alerts = client.state.store.list_system_alerts(category="usage_gap")
+    assert len(alerts) == 1
+    assert alerts[0]["contact_id"] == cid
+
+    # 模拟模型 429 额度耗尽，验证写入 service_issue 告警供助理汇报
+    def fail_429(*args, **kwargs):
+        raise llm.LLMError("LLM 接口返回 HTTP 429")
+
+    monkeypatch.setattr(llm, "chat", fail_429)
+    client.state.store.add_message(cid, "customer", "还在吗")
+    err_res = agent_loop.run_turn(run_ctx, cid)
+    assert err_res["ok"] is False
+    svc_alerts = client.state.store.list_system_alerts(category="service_issue")
+    assert len(svc_alerts) == 1 and "额度" in svc_alerts[0]["summary"]
 
 
 def test_assistant_respects_current_permissions(client, monkeypatch):

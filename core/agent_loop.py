@@ -51,11 +51,74 @@ from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 8
 DEFAULT_MAX_BUBBLES = 4
-_VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill", "check_job_available"})
+_VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill"})
+_SEARCH_LOOP_TOOLS = frozenset({"search_wiki"})
+_CATALOG_EMPTY_REMINDER = (
+    "对应业务资料目录当前为空，不要继续换词重复查询该目录。"
+    "请先完成已确认的必要记录或转交动作，再结合现有资料与边界原则直接调用 "
+    "send_message(messages=[...], continuing=false) 自然回复对方。"
+)
+_REPEATED_SEARCH_REMINDER = (
+    "本轮已多次检索但未获取新资料，请停止继续翻查，避免回复超时。"
+    "如有待记录的关键信息请一并落盘，并立即调用 send_message(messages=[...], continuing=false) 回复对方。"
+)
 _FINAL_ROUND_SEND_REMINDER = (
     "本轮工具调用次数即将达上限。请停止继续查询，如有未落盘的关键写操作一并完成，并立即调用 "
     "send_message(messages=[...], continuing=false) 向对方给出最终口语回复。"
 )
+
+
+def _record_system_alert(
+    ctx: ToolContext,
+    category: str,
+    source: str,
+    summary: str,
+    *,
+    detail: str = "",
+    contact_id: str | None = None,
+) -> None:
+    """将诊断事件写入本地告警箱供老板助理消化汇报；写入失败绝不影响主流程。"""
+    adder = getattr(ctx.store, "add_system_alert", None)
+    if not callable(adder):
+        return
+    try:
+        adder(category, source, summary, detail=detail, contact_id=contact_id)
+    except Exception:
+        log.debug("写入系统告警失败", exc_info=True)
+
+
+def _classify_turn_error(exc: Exception, message: str) -> tuple[str, str, str]:
+    """将自动回复异常归类为 usage_gap / service_issue / tech_bug，并生成面向非技术老板的摘要。"""
+    text = str(message or exc or "")
+    if "LLM 未配置" in text or "未配置" in text:
+        return (
+            "usage_gap",
+            "尚未配置可用 AI 模型，自动回复无法运行",
+            "需要前往设置页配置并启用模型服务。",
+        )
+    if "HTTP 429" in text:
+        return (
+            "service_issue",
+            "当前 AI 模型额度已用完或触发限流，自动回复失败",
+            "请检查模型额度，或在设置中切换备用模型服务。",
+        )
+    if "HTTP 401" in text or "HTTP 403" in text:
+        return (
+            "service_issue",
+            "当前 AI 模型密钥无效或无所选模型权限，自动回复失败",
+            "请检查模型密钥或更换当前密钥有权限访问的模型。",
+        )
+    if "TimeoutError" in text or "连接失败" in text or "HTTP 5" in text:
+        return (
+            "service_issue",
+            "模型服务响应超时或暂时不稳定，本轮自动回复未能发出",
+            f"模型接口未在时限内返回结果（{text[:120]}），可稍后重试或切换更稳定的模型通道。",
+        )
+    return (
+        "tech_bug",
+        "自动回复流程发生程序异常，本轮消息未能发出",
+        f"异常类型：{type(exc).__name__}；摘要：{text[:160]}",
+    )
 REQUIRE_SEND_MESSAGE_ENV = "PCA_REQUIRE_SEND_MESSAGE"
 log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
@@ -148,7 +211,19 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
 def profile_snapshot(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
     schema = ctx.workspace.client_schema()
     preset = ctx.workspace.preset
-    snap = build_profile_snapshot(contact_id, ctx.workspace.client(contact_id), schema, preset)
+    ident_fn = getattr(ctx.store, "identities_for_contact", None)
+    nicknames = (
+        [str(i.get("sender_name") or "").strip() for i in ident_fn(contact_id) if str(i.get("sender_name") or "").strip()]
+        if callable(ident_fn)
+        else []
+    )
+    snap = build_profile_snapshot(
+        contact_id,
+        ctx.workspace.client(contact_id),
+        schema,
+        preset,
+        channel_nicknames=nicknames,
+    )
     snap.update(preset=preset, schema_revision=hashlib.sha256(json.dumps(schema, default=str).encode()).hexdigest())
     return snap
 
@@ -221,6 +296,84 @@ def system_prompt(
     )
 
 
+def _wiki_doc_title(doc: Any) -> str:
+    title = str((getattr(doc, "meta", None) or {}).get("title") or "").strip()
+    if title:
+        return title
+    path = getattr(doc, "path", None)
+    if path is not None:
+        try:
+            with path.open(encoding="utf-8") as fh:
+                first = fh.readline()
+                if first.rstrip() == "---":
+                    for line in fh:
+                        if line.rstrip() == "---":
+                            break
+                else:
+                    m = re.match(r"^#\s+(.+)$", first.strip())
+                    if m:
+                        return m.group(1).strip()
+                for idx, line in enumerate(fh):
+                    if idx >= 20:
+                        break
+                    m = re.match(r"^#\s+(.+)$", line.strip())
+                    if m:
+                        return m.group(1).strip()
+        except OSError:
+            pass
+        return path.stem
+    return ""
+
+
+def wiki_catalog_summary(
+    ctx: ToolContext,
+    *,
+    max_items: int = 40,
+    include_docs: bool = True,
+    include_tables: bool = True,
+) -> str:
+    """汇总当前 AI 可读的知识库标题与数据表目录，仅用于每轮动态区附加，不进入静态 System Prompt。"""
+    from . import wiki_tables
+
+    docs = ctx.workspace.wiki_docs(actor="agent", metadata_only=True) if include_docs else []
+    tables = wiki_tables.list_tables(ctx.workspace, actor="agent") if include_tables else []
+    if not docs and not tables:
+        return ""
+    wiki_root = ctx.workspace.wiki_dir
+    general_titles: list[str] = []
+    seen_titles: set[str] = set()
+    job_count = 0
+    for doc in docs:
+        try:
+            rel = doc.path.relative_to(wiki_root).as_posix()
+        except ValueError:
+            rel = doc.path.name
+        if rel.startswith("jobs/"):
+            job_count += 1
+            continue
+        title = " ".join(_wiki_doc_title(doc).split())
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            general_titles.append(title)
+    lines: list[str] = []
+    if general_titles:
+        shown = general_titles[:max_items]
+        extra = len(general_titles) - len(shown)
+        suffix = f"（另有 {extra} 篇可用 search_wiki 按关键词检索）" if extra > 0 else ""
+        lines.append(f"- 文档：{'、'.join(shown)}{suffix}")
+    if tables:
+        t_parts = []
+        for t in tables[:15]:
+            flabels = "/".join(f["label"] for f in (t.get("fields") or [])[:6])
+            t_parts.append(f"{t['title']}（id={t['id']}" + (f"，字段：{flabels}" if flabels else "") + "）")
+        extra_t = len(tables) - len(t_parts)
+        t_suffix = f"（另有 {extra_t} 张表可用 query_wiki_table 查看）" if extra_t > 0 else ""
+        lines.append(f"- 数据表：{'、'.join(t_parts)}{t_suffix}（查表用 query_wiki_table，登记/更新用 upsert_wiki_table_row）")
+    if job_count > 0:
+        lines.append(f'- 岗位目录：共 {job_count} 篇（查询岗位时调用 search_wiki(category="jobs")）')
+    return "\n".join(lines)
+
+
 def turn_context(
     ctx: ToolContext,
     contact_id: str,
@@ -229,6 +382,9 @@ def turn_context(
     query: str = "",
     current_time: str = "",
     contact_profile_update: str | None = None,
+    wiki_catalog: str | None = None,
+    has_wiki_search_tool: bool | None = None,
+    has_wiki_table_tool: bool | None = None,
     reply_rhythm: str = "",
     turn_instruction: str = "",
     context_messages: Sequence[dict[str, Any]] | None = None,
@@ -237,11 +393,27 @@ def turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
+    if wiki_catalog is None:
+        if has_wiki_search_tool is None and has_wiki_table_tool is None:
+            avail_names = {t["function"]["name"] for t in tools_for(ctx, staff)}
+            inc_docs = "search_wiki" in avail_names
+            inc_tables = "query_wiki_table" in avail_names
+        elif has_wiki_table_tool is None:
+            inc_docs = bool(has_wiki_search_tool)
+            inc_tables = bool(has_wiki_search_tool)
+        else:
+            inc_docs = bool(has_wiki_search_tool)
+            inc_tables = bool(has_wiki_table_tool)
+        wiki_catalog = (
+            wiki_catalog_summary(ctx, include_docs=inc_docs, include_tables=inc_tables)
+            if (inc_docs or inc_tables) else ""
+        )
     return render_turn_context(
         "external",
         preset=ctx.workspace.preset,
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
         contact_profile_update=contact_profile_update,
+        wiki_catalog=wiki_catalog,
         reply_rhythm=reply_rhythm,
         turn_instruction=turn_instruction,
     )
@@ -765,6 +937,11 @@ def _run_tool_rounds(
     retried_text = False
     voice_refreshed = False
     final_round_nudged = False
+    catalog_empty_nudged = False
+    repeated_search_nudged = False
+    reported_empty_catalogs: set[str] = set()
+    search_calls_seen = 0
+    empty_search_calls = 0
     msgs = list(messages)
 
     def _finish(final_text: str) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -891,7 +1068,7 @@ def _run_tool_rounds(
         traj_text = "" if (text and (_unsafe_text(text) or FEEDBACK_TAG_RE.search(text))) else text
         trajectory.append({"role": "assistant", "content": traj_text, "tool_calls": sanitized_calls})
         msgs.append({"role": "assistant", "content": text, "tool_calls": normalized_calls})
-        msgs.extend(_exec_tool_calls(
+        tool_msgs = _exec_tool_calls(
             ctx,
             contact_id,
             normalized_calls,
@@ -906,15 +1083,89 @@ def _run_tool_rounds(
             max_bubbles=max_bubbles,
             delivery_state=delivery_state,
             deferred_handoffs=deferred_handoffs,
-        ))
+        )
+        msgs.extend(tool_msgs)
         if delivery_state.get("delivery_interrupted") or delivery_state["final_delivered"] or (
             deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
         ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
+        call_by_id = {c["id"]: c for c in normalized_calls}
+        round_catalog_empty = False
+        for tm in tool_msgs:
+            if tm.get("role") != "tool":
+                continue
+            call_obj = call_by_id.get(str(tm.get("tool_call_id") or ""))
+            tname = (call_obj.get("function") or {}).get("name", "") if call_obj else ""
+            if tname not in _SEARCH_LOOP_TOOLS:
+                continue
+            search_calls_seen += 1
+            try:
+                parsed = json.loads(tm.get("content") or "{}")
+            except ValueError:
+                parsed = {}
+            res_body = parsed.get("result") if isinstance(parsed, dict) else None
+            if isinstance(res_body, dict) and res_body.get("catalog_empty"):
+                round_catalog_empty = True
+                empty_search_calls += 1
+                cat = str(res_body.get("catalog") or tname)
+                if cat not in reported_empty_catalogs:
+                    reported_empty_catalogs.add(cat)
+                    _record_system_alert(
+                        ctx,
+                        "usage_gap",
+                        "knowledge",
+                        "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+                        detail=f"涉及目录：{cat}；请在知识库补充对应说明文档，补充后 AI 即可自动查询答复。",
+                        contact_id=contact_id,
+                    )
+            elif isinstance(res_body, list) and len(res_body) == 0:
+                empty_search_calls += 1
+                try:
+                    call_args = json.loads(((call_obj or {}).get("function") or {}).get("arguments") or "{}")
+                except ValueError:
+                    call_args = {}
+                req_cat = str(call_args.get("category") or "").strip() if isinstance(call_args, dict) else ""
+                if tname == "search_wiki" and req_cat == "jobs" and not ctx.workspace.jobs(actor="agent"):
+                    round_catalog_empty = True
+                    if "jobs" not in reported_empty_catalogs:
+                        reported_empty_catalogs.add("jobs")
+                        _record_system_alert(
+                            ctx,
+                            "usage_gap",
+                            "knowledge",
+                            "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+                            detail="涉及目录：jobs；请在知识库补充对应说明文档，补充后 AI 即可自动查询答复。",
+                            contact_id=contact_id,
+                        )
+                elif tname == "search_wiki" and not ctx.workspace.wiki_docs(actor="agent"):
+                    round_catalog_empty = True
+                    if "wiki" not in reported_empty_catalogs:
+                        reported_empty_catalogs.add("wiki")
+                        _record_system_alert(
+                            ctx,
+                            "usage_gap",
+                            "knowledge",
+                            "AI 员工接待时查询知识库，但当前工作区暂无可供 AI 阅读的知识库文档",
+                            detail="请前往知识库添加业务说明文档（或确认现有文档未全部设为仅内部可见），补充后 AI 即可自动查询答复。",
+                            contact_id=contact_id,
+                        )
+            elif isinstance(res_body, dict) and res_body.get("total") == 0:
+                empty_search_calls += 1
         called_names = {c["function"]["name"] for c in normalized_calls}
         if has_voice_profile and not voice_refreshed and (called_names & _VOICE_REFRESH_TOOLS):
             voice_refreshed = True
             msgs.append({"role": "system", "content": post_tool_voice_reminder(ctx.workspace.preset)})
+        if round_catalog_empty and require_send and not catalog_empty_nudged:
+            catalog_empty_nudged = True
+            msgs.append({"role": "system", "content": _CATALOG_EMPTY_REMINDER})
+        elif (
+            require_send
+            and not repeated_search_nudged
+            and (empty_search_calls >= 2 or search_calls_seen >= 3)
+            and bool(called_names & _SEARCH_LOOP_TOOLS)
+        ):
+            repeated_search_nudged = True
+            msgs.append({"role": "system", "content": _REPEATED_SEARCH_REMINDER})
         if (
             MAX_TOOL_ROUNDS >= 3
             and tool_rounds == MAX_TOOL_ROUNDS - 1
@@ -1026,18 +1277,21 @@ def _prepare_turn(
     )
     prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile,
                            voice_profile=voice_profile)
+    tool_names_set = {t["function"]["name"] for t in tools}
     dynamic_ctx = turn_context(
         ctx,
         contact_id,
         staff,
         query=last_user,
         contact_profile_update=profile_update,
+        has_wiki_search_tool="search_wiki" in tool_names_set,
+        has_wiki_table_tool="query_wiki_table" in tool_names_set,
         reply_rhythm=rhythm,
         context_messages=hist,
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
-    from .learning import snapshot
+    from .online_learning import snapshot
     book_sha = snapshot(ctx.workspace, staff.get("playbook") or "")
     return {
         "tools": tools,
@@ -1191,6 +1445,8 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
         log.warning("AI 回复失败：%s", type(e).__name__)
+        category, summary, detail = _classify_turn_error(e, error)
+        _record_system_alert(ctx, category, "auto_reply", summary, detail=detail, contact_id=contact_id)
         if ctx.turn_current():
             _event(ctx, contact_id, f"AI 回复出错：{error}", {"event": "error", "error": error})
         return {"ok": False, "error": error}

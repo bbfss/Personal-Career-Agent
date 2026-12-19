@@ -1,0 +1,10 @@
+id: tables
+name: 多维表格
+icon: 📊
+category: knowledge
+description: 在知识库中自由创建符合本公司业务的多维表格（表格、看板、画廊、日历视图），支持按字段设置 AI 读写权限。
+version: '1.0'
+kind: builtin
+auth: none
+config_schema: []
+default_enabled: true

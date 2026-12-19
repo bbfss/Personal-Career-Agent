@@ -43,6 +43,16 @@ def _title(doc: Doc) -> str:
     return m.group(1).strip() if m else doc.path.stem
 
 
+def _job_meta(meta: dict) -> dict:
+    out = dict(meta)
+    if out.get("headcount") not in (None, ""):
+        try:
+            out["remaining"] = int(out.get("headcount") or 0) - int(out.get("filled") or 0)
+        except (TypeError, ValueError):
+            pass
+    return jsonable(out)
+
+
 def _meta_text(doc: Doc) -> str:
     parts = []
     for k in _META_KEYS:
@@ -59,23 +69,56 @@ def _meta_text(doc: Doc) -> str:
     description=(
         "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
         "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
-        "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
+        "如果对方一次问多个主题（如同时问押金、电动车、带啥材料），直接用 queries 数组在单次调用里批量检索并合并去重返回，不必拆成多轮。"
+        "需要算距离、查路线或发定位时，先用本工具查出对应文档里的地址、坐标和名额等字段，再填入 amap_query 或 send_map_location；查以前聊过什么用 search_chat_history。"
         "按相关度排序，snippet 包含每篇命中文档的完整可见正文，岗位文档另附头部字段 meta。"
     ),
     parameters={
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "检索词，可以是一句话或几个关键词，如“押金 退还”“晚班 兼职 上城区”"},
+            "query": {"type": "string", "description": "单主题检索词，如“押金 退还”“晚班 兼职 上城区”（与 queries 二选一）"},
+            "queries": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 4,
+                "description": "多主题批量检索词列表（最多 4 组），如 [\"押金 费用\", \"电动车 租车\", \"入职 材料\"]；一次调用合并去重返回",
+            },
             "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "返回条数"},
             "category": {"type": ["string", "null"], "enum": ["jobs", "general", None],
                          "description": "jobs 只查岗位，general 只查通用文档，不传则全部"},
         },
-        "required": ["query"],
+        "required": [],
     },
 )
-def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | None = None) -> list[dict]:
-    qtokens = list(dict.fromkeys(tokenize(query or "")))
-    if not qtokens:
+def search_wiki(
+    ctx: ToolContext,
+    query: str | None = None,
+    top_k: int = 5,
+    category: str | None = None,
+    queries: list[str] | None = None,
+) -> list[dict]:
+    raw_queries: list[str] = []
+    seen_q: set[str] = set()
+    candidates: list[str] = []
+    if isinstance(query, str) and query.strip():
+        candidates.append(query.strip())
+    if isinstance(queries, str) and queries.strip():
+        candidates.append(queries.strip())
+    elif isinstance(queries, list):
+        candidates.extend(q.strip() for q in queries if isinstance(q, str) and q.strip())
+    for q in candidates:
+        if q not in seen_q:
+            seen_q.add(q)
+            raw_queries.append(q)
+            if len(raw_queries) >= 4:
+                break
+
+    query_tokens: list[tuple[str, list[str]]] = []
+    for q in raw_queries:
+        toks = list(dict.fromkeys(tokenize(q)))
+        if toks:
+            query_tokens.append((q, toks))
+    if not query_tokens:
         raise ToolError("检索词为空，请给出关键词")
     rider = ctx.workspace.preset == "rider"
     if rider and category not in (None, "jobs", "general"):
@@ -100,33 +143,97 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
 
     n = len(docs)
     avgdl = sum(d[3] for d in docs) / n or 1.0
-    df = Counter(t for _, _, tf, _ in docs for t in qtokens if t in tf)
-    scored = []
-    for doc, is_job, tf, dl in docs:
-        score = 0.0
-        for t in qtokens:
-            f = tf.get(t)
-            if not f:
+
+    def _score_one(qtokens: list[str]) -> list[tuple[float, Doc, bool]]:
+        df = Counter(t for _, _, tf, _ in docs for t in qtokens if t in tf)
+        scored = []
+        for doc, is_job, tf, dl in docs:
+            score = 0.0
+            for t in qtokens:
+                f = tf.get(t)
+                if not f:
+                    continue
+                idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+                score += idf * f * (_K1 + 1) / (f + _K1 * (1 - _B + _B * dl / avgdl))
+            if score > 0:
+                scored.append((score, doc, is_job))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored
+
+    k = max(1, min(20, int(top_k)))
+    if len(query_tokens) == 1:
+        _, qtokens = query_tokens[0]
+        scored = _score_one(qtokens)
+        out = []
+        for score, doc, is_job in scored[:k]:
+            body = _visible_body(doc, ctx.actor)
+            item = {
+                "path": doc.path.relative_to(wiki).as_posix(),
+                "title": _title(doc),
+                "snippet": body if rider else section(body, qtokens),
+                "score": round(score, 3),
+            }
+            if is_job:
+                item["meta"] = _job_meta(doc.meta)
+            out.append(item)
+        return out
+
+    # 多主题批量检索：每个子主题保底取前若干篇并按轮转优先级去重合并，防止单一长词挤掉其他子问题
+    per_q = max(2, min(k, 4))
+    max_total = max(k, min(10, len(query_tokens) * 3))
+    ranked_per_q = [(q, toks, _score_one(toks)[:per_q]) for q, toks in query_tokens]
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for rank in range(per_q):
+        for q, toks, hits in ranked_per_q:
+            if rank >= len(hits):
                 continue
-            idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
-            score += idf * f * (_K1 + 1) / (f + _K1 * (1 - _B + _B * dl / avgdl))
-        if score > 0:
-            scored.append((score, doc, is_job))
-    scored.sort(key=lambda x: x[0], reverse=True)
+            score, doc, is_job = hits[rank]
+            rel = doc.path.relative_to(wiki).as_posix()
+            entry = merged.get(rel)
+            if entry is None:
+                entry = {
+                    "doc": doc,
+                    "is_job": is_job,
+                    "score": score,
+                    "matched_queries": [q],
+                    "token_groups": [toks],
+                }
+                merged[rel] = entry
+                order.append(rel)
+            else:
+                if score > entry["score"]:
+                    entry["score"] = score
+                if q not in entry["matched_queries"]:
+                    entry["matched_queries"].append(q)
+                    entry["token_groups"].append(toks)
 
     out = []
-    for score, doc, is_job in scored[:max(1, int(top_k))]:
+    for rel in order[:max_total]:
+        entry = merged[rel]
+        doc = entry["doc"]
         body = _visible_body(doc, ctx.actor)
+        snippet = body if rider else sections_for_queries(body, entry["token_groups"])
         item = {
-            "path": doc.path.relative_to(wiki).as_posix(),
+            "path": rel,
             "title": _title(doc),
-            "snippet": body if rider else section(body, qtokens),
-            "score": round(score, 3),
+            "snippet": snippet,
+            "score": round(entry["score"], 3),
+            "matched_queries": entry["matched_queries"],
         }
-        if is_job:
-            item["meta"] = jsonable(doc.meta)
+        if entry["is_job"]:
+            item["meta"] = _job_meta(doc.meta)
         out.append(item)
     return out
+
+
+def sections_for_queries(body: str, token_groups: list[list[str]]) -> str:
+    parts: list[str] = []
+    for toks in token_groups:
+        s = section(body, toks)
+        if s and s not in parts:
+            parts.append(s)
+    return "\n\n".join(parts)[:2400]
 
 
 def section(body, tokens):

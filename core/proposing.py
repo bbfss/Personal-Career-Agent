@@ -41,7 +41,9 @@ from data.persona import (
 
 from . import llm
 from .agent_registry import RevisionConflict, Staff
+from .experience import Decision, Example, FORMAT as EXPERIENCE_FORMAT
 from .store import REVIEW_TARGETS, Store
+from .tools import load_tools
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
 
@@ -357,7 +359,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是对话标注归因分析专家（提议机�
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
 2. 仅涉及语感、语气词、措辞润色、分段节奏或口语化改写的，一律判为 `unattributable`（`reason_code="style_nuance"`），不强行编造规则。
 3. 严禁输出 `persona_style`、`tool_policy` 或任何规定以外的 target！唯一允许的 3 个目标桶为：
-   - `playbook_rule`：场景写触发条件，怎么做写直接回复、工具调用或执行已有 SOP。把有依据的信息取舍和措辞归在对应场景中（归入 playbook.md 托管块）。payload: `{"situation": "{customer_label}情境", "action": "具体处理步骤或工具用法"}`
+   - `playbook_rule`：场景写触发条件，怎么做写处理思路、工具调用或执行已有 SOP。只写业务前提、信息取舍与边界，不要写死“句中不用逗号”“只发一句”等机械标点或字数硬限制，真实语气通过 `examples` 示范体现（归入 playbook.md 托管块）。payload: `{"situation": "{customer_label}情境", "action": "处理思路或边界", "scene": "可选大场景", "condition": "可选具体前提", "examples": [{"context_summary": "压缩前文", "customer": "逐字照录最后一条对方消息", "reply": "逐字照录 chosen 中的脱敏真人回复"}], "actions": [{"type": "reply", "instruction": "如何回复"}]}`；其中 `examples` 必须逐字引用原始脱敏问答（无 `chosen` 或涉及个案承诺、敏感信息、脱敏占位符时留空 `[]`），`actions` 可选并需遵循工具/SOP 结构（`reply`/`wait`/`tool`/`sop`，且 `wait`/`tool`/`sop` 位于本层末项）。
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
@@ -400,10 +402,15 @@ def _build_attribution_messages(
     wiki_paths: list[str],
     domain: dict[str, Any] | None = None,
     general: bool = False,
+    available_tools: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, str]]:
     inventory = {
         "existing_playbook_rules": [
-            {"situation": r.get("situation"), "action": r.get("action")}
+            {
+                "situation": r.get("situation"),
+                "action": r.get("action"),
+                **({"examples": r.get("examples")} if r.get("examples") else {}),
+            }
             for r in playbook_rules[:MAX_PLAYBOOK_RULES]
         ],
         "available_skills": [
@@ -411,6 +418,7 @@ def _build_attribution_messages(
             for s in skills
         ],
         "available_wiki_paths": wiki_paths[:60],
+        **({"available_tools": sorted(available_tools)} if available_tools else {}),
     }
     annotations_payload = []
     for ann in batch:
@@ -734,7 +742,163 @@ def _demote(
     }
 
 
-def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Workspace) -> dict[str, Any]:
+_EXAMPLE_FORBIDDEN_RE = re.compile(r"[<>]|https?://|\d{7}")
+
+
+def _clean_example_text(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s or _has_redaction_placeholder(s):
+        return False
+    return not bool(_EXAMPLE_FORBIDDEN_RE.search(s.replace("<sep>", "")))
+
+
+def _extract_grounded_example(
+    sample: dict[str, Any],
+    *,
+    fallback_summary: str,
+    domain: dict[str, Any],
+    general: bool,
+) -> dict[str, str] | None:
+    """从脱敏标注样本中提取可逐字核验的 (customer, chosen) 真人示范案例；不安全或含敏感承诺时返回 None。"""
+    context = sample.get("context") if isinstance(sample.get("context"), list) else []
+    chosen = str(sample.get("chosen") or "").strip()
+    if not context or not chosen:
+        return None
+    last = context[-1] if isinstance(context[-1], dict) else None
+    if not last or str(last.get("role") or "") not in ("user", "customer"):
+        return None
+    customer = str(last.get("content") or last.get("text") or "").strip()
+    if not customer:
+        return None
+    if not (_clean_example_text(customer) and _clean_example_text(chosen)):
+        return None
+    if _check_sensitive(chosen, domain=domain, general=general):
+        return None
+
+    prior_parts: list[str] = []
+    for m in context[-3:-1]:
+        if not isinstance(m, dict):
+            continue
+        role_label = "对方" if str(m.get("role") or "") in ("user", "customer") else "员工"
+        body = " ".join(str(m.get("content") or m.get("text") or "").split())[:60]
+        if body and _clean_example_text(body):
+            prior_parts.append(f"{role_label}：{body}")
+    summary = "；".join(prior_parts) if prior_parts else " ".join(str(fallback_summary or "").split())[:120]
+    if not summary or not _clean_example_text(summary):
+        summary = "日常接待对话"
+    return {"context_summary": summary[:160], "customer": customer, "reply": chosen}
+
+
+def _merge_examples(groups: list[list[dict[str, Any]]], *, cap: int = 5) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for items in groups:
+        for raw in items or []:
+            if not isinstance(raw, dict):
+                continue
+            cust = str(raw.get("customer") or "").strip()
+            rep = str(raw.get("reply") or "").strip()
+            ctx_sum = str(raw.get("context_summary") or "").strip()
+            if not (cust and rep and ctx_sum) or (cust, rep) in seen:
+                continue
+            seen.add((cust, rep))
+            out.append({"context_summary": ctx_sum, "customer": cust, "reply": rep})
+            if len(out) >= cap:
+                return out
+    return out
+
+
+def _sanitize_playbook_structured(
+    payload: dict[str, Any],
+    sample: dict[str, Any],
+    ws: Workspace,
+    *,
+    available_tools: set[str] | None = None,
+) -> None:
+    """按 experience.py 契约校验/补全 playbook_rule 的 examples 与 actions，剔除编造或越权结构。"""
+    domain = ws.domain()
+    general = ws.preset == "general"
+    sit = str(payload.get("situation") or "").strip()
+    act = str(payload.get("action") or "").strip()
+    grounded = _extract_grounded_example(sample, fallback_summary=sit, domain=domain, general=general)
+    evidence_pairs = {(grounded["customer"], grounded["reply"])} if grounded else set()
+
+    for key in ("scene", "condition"):
+        raw_val = payload.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            cleaned = raw_val.strip()
+            if (
+                not re.search(r"[\r\n<>]", cleaned)
+                and not _has_redaction_placeholder(cleaned)
+                and not _has_long_digits(cleaned)
+                and not _check_sensitive(cleaned, domain=domain, general=general)
+            ):
+                payload[key] = cleaned
+            else:
+                payload.pop(key, None)
+        else:
+            payload.pop(key, None)
+
+    valid_examples: list[dict[str, str]] = []
+    raw_examples = payload.get("examples")
+    if isinstance(raw_examples, list):
+        for item in raw_examples:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ex = Example.model_validate(item)
+            except Exception:
+                continue
+            if (ex.customer, ex.reply) not in evidence_pairs:
+                continue
+            if not _clean_example_text(ex.context_summary):
+                continue
+            valid_examples.append(ex.model_dump())
+    if not valid_examples and grounded is not None:
+        valid_examples = [grounded]
+    valid_examples = _merge_examples([valid_examples], cap=5)
+    if valid_examples:
+        payload["examples"] = valid_examples
+    else:
+        payload.pop("examples", None)
+
+    raw_actions = payload.get("actions")
+    if isinstance(raw_actions, list) and raw_actions:
+        tools_set = set(available_tools) if available_tools is not None else set(load_tools())
+        sops_set = {s["id"] for s in ws.skills(enabled_only=True, full=False)}
+        try:
+            decision = Decision.model_validate({
+                "condition": payload.get("condition") or sit,
+                "strategy": act,
+                "examples": valid_examples,
+                "actions": raw_actions,
+            })
+            depth = decision.check(tools_set, sops_set, evidence_pairs)
+            dumped_json = decision.model_dump_json().replace("<sep>", "")
+            if (
+                _has_redaction_placeholder(dumped_json)
+                or _EXAMPLE_FORBIDDEN_RE.search(dumped_json)
+                or _check_sensitive(dumped_json, domain=domain, general=general)
+            ):
+                raise ValueError("actions 含敏感或非法标记")
+        except Exception:
+            payload.pop("actions", None)
+            payload.pop("tool_depth", None)
+        else:
+            payload["actions"] = decision.model_dump()["actions"]
+            payload["tool_depth"] = depth
+    else:
+        payload.pop("actions", None)
+        payload.pop("tool_depth", None)
+
+
+def _apply_gates(
+    raw_item: dict[str, Any] | None,
+    ann: dict[str, Any],
+    ws: Workspace,
+    *,
+    available_tools: set[str] | None = None,
+) -> dict[str, Any]:
     """服务端确定性门禁 G1–G8：任一阻断性门禁不通过即改判 unattributable。"""
     ann_id = int(ann["id"])
     sample = ann.get("sample") or {}
@@ -939,6 +1103,7 @@ def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Works
                 ann_id, reason_code="one_off_fact", gate_failed="G4:redaction_or_digits",
                 confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
             )
+        _sanitize_playbook_structured(payload, sample, ws, available_tools=available_tools)
     elif target == "skill_sop":
         checked = [str(payload.get("name") or ""), str(payload.get("description") or ""), payload["after_text"]]
         if _has_redaction_placeholder(*checked):
@@ -1345,6 +1510,7 @@ def execute_proposal_run(
                 wiki_paths=wiki_paths,
                 domain=domain,
                 general=ws.preset == "general",
+                available_tools=available_tools,
             )
             parsed = _parse_llm_json(_invoke_llm(msgs))
             raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
@@ -1358,7 +1524,7 @@ def execute_proposal_run(
             for ann in batch:
                 aid = int(ann["id"])
                 with ws.transaction():
-                    gated = [_apply_gates(it, ann, ws) for it in (by_ann_id.get(aid) or [None])]
+                    gated = [_apply_gates(it, ann, ws, available_tools=available_tools) for it in (by_ann_id.get(aid) or [None])]
                 kept: list[dict[str, Any]] = []
                 seen_keys: set[str] = set()
                 for g in gated:  # 一条标注可归因出多条互相独立的提议；同 target+payload 去重
@@ -1398,7 +1564,7 @@ def execute_proposal_run(
                 attributions[aid] = {**attr, "more": []}
                 to_attribute.append(ann)
         elif human_replies:
-            from .distill import distill
+            from .offline_learning import distill
 
             store.update_proposal_run(run_id, kind="dual" if to_attribute else "induct")
             induction_props, _, observed_ids = distill(
@@ -1585,7 +1751,13 @@ def execute_proposal_run(
             if existing_rule and (existing_rule.get("source") == "human_correction" or existing_rule.get("sop_proposal_id")):
                 _mark(aid, "covered")
                 continue
-            if existing_rule and normalize_rule_signature(existing_rule.get("action", ""), target="act") == normalize_rule_signature(act, target="act"):
+            attr_examples = list(attr["payload"].get("examples") or [])
+            attr_actions = attr["payload"].get("actions")
+            same_action = existing_rule and (
+                normalize_rule_signature(existing_rule.get("action", ""), target="act")
+                == normalize_rule_signature(act, target="act")
+            )
+            if same_action and (not attr_actions or attr_actions == existing_rule.get("actions")):
                 _mark(aid, "covered")
                 continue
             _flag_rejected(attr, sig)
@@ -1603,6 +1775,11 @@ def execute_proposal_run(
                 "explicit": False,
                 "sensitive": False,
                 "rationales": [],
+                "examples": [],
+                "decision_actions": None,
+                "scene": "",
+                "condition": "",
+                "tool_depth": None,
             })
             seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
             if now_ts - seen_at <= CLUE_RETENTION_DAYS * 86400.0:
@@ -1610,6 +1787,15 @@ def execute_proposal_run(
             grp["actions"][act] += 1
             grp["latest_action"] = act
             grp["anns"].append(ann)
+            if attr_examples:
+                grp["examples"] = _merge_examples([grp["examples"], attr_examples], cap=5)
+            if attr_actions:
+                grp["decision_actions"] = attr_actions
+                grp["tool_depth"] = attr["payload"].get("tool_depth")
+            if attr["payload"].get("scene"):
+                grp["scene"] = attr["payload"]["scene"]
+            if attr["payload"].get("condition"):
+                grp["condition"] = attr["payload"]["condition"]
             grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
             grp["explicit"] = grp["explicit"] or bool(attr.get("explicit"))
             grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
@@ -1653,8 +1839,16 @@ def execute_proposal_run(
             sit = grp["situation"]
             act = grp["chosen_action"]
             prev_rule = grp["prev_rule"]
+            merged_examples = _merge_examples(
+                [(prev_rule.get("examples") or []) if prev_rule else [], grp["examples"]],
+                cap=5,
+            )
             before_line = f"场景：{prev_rule['situation']}\n怎么做：{prev_rule['action']}" if prev_rule else ""
             after_line = f"场景：{sit}\n怎么做：{act}"
+            if merged_examples:
+                after_line += "\nexamples：" + json.dumps(merged_examples, ensure_ascii=False, separators=(",", ":"))
+            if grp["decision_actions"]:
+                after_line += "\nactions：" + json.dumps(grp["decision_actions"], ensure_ascii=False, separators=(",", ":"))
             source_ids = sorted({
                 int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
             } | {int(a["id"]) for a in grp["anns"]})
@@ -1663,6 +1857,23 @@ def execute_proposal_run(
                 f"（{distinct_cnt} 位不同{customer_label}，含明确规则批注）" if grp["explicit"]
                 else f"（{distinct_cnt} 位不同{customer_label}）"
             )
+            pb_payload: dict[str, Any] = {
+                "situation": sit,
+                "action": act,
+                "count": distinct_cnt,
+                "explicit": grp["explicit"],
+                "prev_rule": prev_rule,
+            }
+            if grp["scene"]:
+                pb_payload["scene"] = grp["scene"]
+            if grp["condition"]:
+                pb_payload["condition"] = grp["condition"]
+            if merged_examples:
+                pb_payload["examples"] = merged_examples
+            if grp["decision_actions"]:
+                pb_payload["actions"] = grp["decision_actions"]
+                if grp["tool_depth"] is not None:
+                    pb_payload["tool_depth"] = grp["tool_depth"]
             proposal_data = {
                 "run_id": run_id,
                 "persona_id": persona_id,
@@ -1675,13 +1886,7 @@ def execute_proposal_run(
                 "base_sha": pb_base_sha,
                 "before_text": before_line,
                 "after_text": after_line,
-                "payload": {
-                    "situation": sit,
-                    "action": act,
-                    "count": distinct_cnt,
-                    "explicit": grp["explicit"],
-                    "prev_rule": prev_rule,
-                },
+                "payload": pb_payload,
                 "signature": sig,
                 "sensitive": grp["sensitive"],
                 "source_annotation_ids": source_ids,
@@ -1949,7 +2154,7 @@ def execute_proposal_run(
                 _mark(int(a["id"]), "proposed")
 
         # Scan the live version even on a maintenance run with no new annotations.
-        from .distill import propose_deep_sops
+        from .offline_learning import propose_deep_sops
         created_proposals.extend(propose_deep_sops(
             store, ws, run, synth_fn or _invoke_llm, domain, available_tools, now_ts,
         ))

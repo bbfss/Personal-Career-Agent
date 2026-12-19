@@ -170,7 +170,8 @@ def test_explicit_rider_preset_keeps_rider_business(root, monkeypatch):
         staff = agent_loop.staff_of(ctx, cid)
         prompt = agent_loop.system_prompt(ctx, cid, staff)
         names = {t["function"]["name"] for t in agent_loop.tools_for(ctx, staff)}
-        assert "骑手招聘客服" in prompt and "推荐岗位前先查实时名额" in prompt
-        assert {"check_job_available", "schedule_interview", "send_map_location", "update_rider_profile"} <= names
+        assert "骑手招聘客服" in prompt and "推荐岗位或解答地点政策前先用 `search_wiki`" in prompt
+        assert {"schedule_interview", "send_map_location", "update_rider_profile"} <= names
+        assert "check_job_available" not in names
         assert "发定位" in post_tool_voice_reminder("rider") and counterpart("rider") == "骑手"
         assert "[骑手]" in build_compaction_messages("", [{"role": "customer", "text": "在吗"}], preset="rider")[1]["content"]

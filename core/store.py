@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -79,6 +80,44 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
   created_at REAL NOT NULL,
   basis TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS system_alerts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id    TEXT NOT NULL,
+  category    TEXT NOT NULL CHECK(category IN ('usage_gap','service_issue','tech_bug')),
+  source      TEXT NOT NULL,
+  summary     TEXT NOT NULL,
+  detail      TEXT NOT NULL DEFAULT '',
+  contact_id  TEXT,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_system_alerts_created ON system_alerts(created_at DESC);
+CREATE TABLE IF NOT EXISTS wiki_changes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  action      TEXT NOT NULL CHECK(action IN ('create','update','delete')),
+  path        TEXT NOT NULL,
+  title       TEXT NOT NULL DEFAULT '',
+  actor       TEXT NOT NULL DEFAULT '本机',
+  is_private  INTEGER NOT NULL DEFAULT 0,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_changes_created ON wiki_changes(created_at DESC);
+CREATE TABLE IF NOT EXISTS wiki_ops (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  op_id         TEXT NOT NULL UNIQUE,
+  origin_device TEXT NOT NULL,
+  origin_name   TEXT NOT NULL DEFAULT '',
+  origin_seq    INTEGER NOT NULL,
+  action        TEXT NOT NULL CHECK(action IN ('create','update','delete')),
+  path          TEXT NOT NULL,
+  title         TEXT NOT NULL DEFAULT '',
+  content       TEXT,
+  content_sha   TEXT NOT NULL DEFAULT '',
+  parent_op_id  TEXT NOT NULL DEFAULT '',
+  created_at    REAL NOT NULL,
+  UNIQUE(origin_device, origin_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_ops_path ON wiki_ops(path, id DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_ops_created ON wiki_ops(created_at ASC, id ASC);
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
@@ -1187,6 +1226,274 @@ class Store:
             return True
         finally:
             self.assistant_lock.release()
+
+    def add_system_alert(
+        self,
+        category: str,
+        source: str,
+        summary: str,
+        *,
+        detail: str = "",
+        contact_id: str | None = None,
+        publish: bool = True,
+    ) -> dict[str, Any]:
+        """记录一条供老板助理消化翻译的系统诊断或知识缺口事件（保留最近 500 条）。"""
+        if category not in ("usage_gap", "service_issue", "tech_bug"):
+            raise ValueError(f"非法告警分类：{category}")
+        prefix = {"usage_gap": "gap", "service_issue": "svc", "tech_bug": "err"}[category]
+        event_id = f"{prefix}-{uuid.uuid4().hex[:6]}"
+        now = time.time()
+        clean_source = str(source or "system").strip()[:64] or "system"
+        clean_summary = str(summary or "").strip()[:300]
+        clean_detail = str(detail or "").strip()[:600]
+        cid = str(contact_id).strip() if contact_id else None
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO system_alerts(event_id,category,source,summary,detail,contact_id,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (event_id, category, clean_source, clean_summary, clean_detail, cid, now),
+            )
+            self._db.execute(
+                "DELETE FROM system_alerts WHERE id NOT IN "
+                "(SELECT id FROM system_alerts ORDER BY id DESC LIMIT 500)"
+            )
+            aid = cur.lastrowid
+        item = {
+            "id": aid,
+            "event_id": event_id,
+            "category": category,
+            "source": clean_source,
+            "summary": clean_summary,
+            "detail": clean_detail,
+            "contact_id": cid,
+            "created_at": now,
+        }
+        if publish:
+            self.publish({"type": "system_alert", "event_id": event_id, "category": category, "source": clean_source})
+        return item
+
+    def list_system_alerts(
+        self,
+        *,
+        limit: int = 50,
+        category: str | None = None,
+        since_hours: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """按时间倒序读取系统告警与资料缺口事件。"""
+        cap = max(1, min(100, int(limit or 50)))
+        clauses: list[str] = []
+        args: list[Any] = []
+        if category:
+            clauses.append("category=?")
+            args.append(str(category).strip())
+        if since_hours is not None and since_hours > 0:
+            clauses.append("created_at>=?")
+            args.append(time.time() - float(since_hours) * 3600.0)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM system_alerts{where} ORDER BY id DESC LIMIT ?",
+                (*args, cap),
+            ).fetchall()
+        return [
+            {k: r[k] for k in ("id", "event_id", "category", "source", "summary", "detail", "contact_id", "created_at")}
+            for r in rows
+        ]
+
+    def add_wiki_change(
+        self,
+        action: str,
+        path: str,
+        *,
+        title: str = "",
+        actor: str = "本机",
+        is_private: bool = False,
+    ) -> dict[str, Any]:
+        """记录知识库文档的新增、修改或删除动态（保留最近 500 条）。"""
+        if action not in ("create", "update", "delete"):
+            raise ValueError(f"非法知识库变更类型：{action}")
+        now = time.time()
+        clean_path = str(path or "").strip()[:300]
+        clean_title = str(title or "").strip()[:200]
+        clean_actor = str(actor or "本机").strip()[:80] or "本机"
+        priv = 1 if is_private else 0
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO wiki_changes(action,path,title,actor,is_private,created_at) VALUES (?,?,?,?,?,?)",
+                (action, clean_path, clean_title, clean_actor, priv, now),
+            )
+            self._db.execute(
+                "DELETE FROM wiki_changes WHERE id NOT IN "
+                "(SELECT id FROM wiki_changes ORDER BY id DESC LIMIT 500)"
+            )
+            cid = cur.lastrowid
+        return {
+            "id": cid,
+            "action": action,
+            "path": clean_path,
+            "title": clean_title,
+            "actor": clean_actor,
+            "is_private": bool(priv),
+            "created_at": now,
+        }
+
+    def list_wiki_changes(
+        self,
+        *,
+        limit: int = 30,
+        include_private: bool = False,
+    ) -> list[dict[str, Any]]:
+        """按时间倒序读取知识库变更动态；默认隐藏仅内部文档记录。"""
+        cap = max(1, min(100, int(limit or 30)))
+        where = "" if include_private else " WHERE is_private=0"
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM wiki_changes{where} ORDER BY id DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "action": r["action"],
+                "path": r["path"],
+                "title": r["title"],
+                "actor": r["actor"],
+                "is_private": bool(r["is_private"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _row_wiki_op(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "op_id": r["op_id"],
+            "origin_device": r["origin_device"],
+            "origin_name": r["origin_name"],
+            "origin_seq": r["origin_seq"],
+            "action": r["action"],
+            "path": r["path"],
+            "title": r["title"],
+            "content": r["content"],
+            "content_sha": r["content_sha"],
+            "parent_op_id": r["parent_op_id"],
+            "created_at": r["created_at"],
+        }
+
+    def has_wiki_op(self, op_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT 1 FROM wiki_ops WHERE op_id=?", (str(op_id),)).fetchone()
+        return row is not None
+
+    def latest_wiki_op_for_path(self, path: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM wiki_ops WHERE path=? ORDER BY id DESC LIMIT 1",
+                (str(path),),
+            ).fetchone()
+        return self._row_wiki_op(row) if row else None
+
+    def has_unseen_wiki_ops_on_path(self, path: str, parent_op_id: str, exclude_device: str) -> bool:
+        """判断本机在 parent_op_id 之后是否还有来自其他设备的新变更（用于共享表删除分叉保护）。"""
+        with self._lock:
+            parent_row = (
+                self._db.execute(
+                    "SELECT id FROM wiki_ops WHERE path=? AND op_id=?",
+                    (str(path), str(parent_op_id)),
+                ).fetchone()
+                if parent_op_id else None
+            )
+            if parent_row is None:
+                hit = self._db.execute(
+                    "SELECT 1 FROM wiki_ops WHERE path=? AND origin_device<>? LIMIT 1",
+                    (str(path), str(exclude_device)),
+                ).fetchone()
+                return hit is not None
+            hit = self._db.execute(
+                "SELECT 1 FROM wiki_ops WHERE path=? AND id>? AND origin_device<>? LIMIT 1",
+                (str(path), int(parent_row[0]), str(exclude_device)),
+            ).fetchone()
+            return hit is not None
+
+    def record_wiki_op(
+        self,
+        *,
+        origin_device: str,
+        origin_name: str,
+        action: str,
+        path: str,
+        title: str = "",
+        content: str | None = None,
+        content_sha: str = "",
+        parent_op_id: str = "",
+        op_id: str | None = None,
+        origin_seq: int | None = None,
+        created_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        """幂等写入去中心化 Wiki 操作账本；若 op_id 已存在返回 None。"""
+        if action not in ("create", "update", "delete"):
+            raise ValueError(f"非法 Wiki 操作类型：{action}")
+        dev = str(origin_device or "local").strip() or "local"
+        name = str(origin_name or "本机").strip()[:80] or "本机"
+        rel = str(path or "").strip()
+        ts = float(created_at) if created_at is not None else time.time()
+        csha = str(content_sha or "")
+        if not csha and content is not None:
+            csha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+        parent = str(parent_op_id or "")
+        with self._lock, self._db:
+            if op_id and self._db.execute("SELECT 1 FROM wiki_ops WHERE op_id=?", (op_id,)).fetchone():
+                return None
+            if origin_seq is None:
+                row = self._db.execute(
+                    "SELECT COALESCE(MAX(origin_seq), 0) FROM wiki_ops WHERE origin_device=?",
+                    (dev,),
+                ).fetchone()
+                seq = int(row[0]) + 1
+            else:
+                seq = int(origin_seq)
+                if self._db.execute(
+                    "SELECT 1 FROM wiki_ops WHERE origin_device=? AND origin_seq=?",
+                    (dev, seq),
+                ).fetchone():
+                    return None
+            oid = str(op_id or "").strip()
+            if not oid:
+                raw_key = f"{dev}|{seq}|{action}|{rel}|{csha}|{parent}".encode("utf-8")
+                oid = hashlib.sha256(raw_key).hexdigest()[:24]
+            self._db.execute(
+                "INSERT INTO wiki_ops("
+                "op_id,origin_device,origin_name,origin_seq,action,path,title,content,content_sha,parent_op_id,created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (oid, dev, name, seq, action, rel, str(title or "")[:200], content, csha, parent, ts),
+            )
+        return {
+            "op_id": oid,
+            "origin_device": dev,
+            "origin_name": name,
+            "origin_seq": seq,
+            "action": action,
+            "path": rel,
+            "title": str(title or "")[:200],
+            "content": content,
+            "content_sha": csha,
+            "parent_op_id": parent,
+            "created_at": ts,
+        }
+
+    def list_wiki_ops(self, *, since: float = 0.0, limit: int = 500) -> list[dict[str, Any]]:
+        cap = max(1, min(1000, int(limit or 500)))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM wiki_ops WHERE created_at>=? ORDER BY created_at ASC, id ASC LIMIT ?",
+                (float(since or 0.0), cap),
+            ).fetchall()
+        return [self._row_wiki_op(r) for r in rows]
+
+    def list_wiki_op_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT op_id FROM wiki_ops").fetchall()
+        return {str(r[0]) for r in rows}
 
     def conversation_starts(self):
         with self._lock:

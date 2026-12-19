@@ -1,12 +1,12 @@
 // 知识库：左侧分类与文档目录，右侧阅读或编辑；手机为「目录 → 阅读 → 编辑」
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Tags, Trash2, Undo2, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, Network, Pencil, Plus, Search, Table2, Tags, Trash2, Undo2, Users, X } from "lucide-react";
 import {
   adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
   legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, resolveListSelection, routeWriteScope, supports, useConnections,
-  useConvStore, useDeviceConn, useDeviceKey, useDeviceResources, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
+  useConvStore, useDeviceConn, useDeviceKey, useDeviceResources, useMergedConvs, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
   type DeviceConn, type DeviceKey, type HeldSelection, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory,
-  type WikiDoc, type WikiEntry, type WikiHit, type WriteTarget,
+  type WikiDoc, type WikiEntry, type WikiHit, type WikiTableSummary, type WriteTarget,
 } from "../core";
 import {
   cx, Empty, go, guardLeave, href, Markdown, Modal, NoWriteTarget, Select, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useDebounced,
@@ -14,9 +14,16 @@ import {
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
 import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
+import { NewTableModal, WikiTablePane } from "./WikiTable";
+import { Floating, MenuItem } from "../components/DataTable";
+
+const ContactsView = lazy(() => import("./Contacts"));
+const CONTACTS_TABLE_ROUTE = "table:__contacts__";
 
 const NEW_DOC = "new";
+const TABLE_PREFIX = "table:";
 const UNSORTED = "未分类";
+const isTableRoute = (id?: string) => !!id && id.startsWith(TABLE_PREFIX);
 
 // 上次阅读的文档，按设备身份记在内存里，最近读过的排在最后
 const lastRead = new Map<string, string>();
@@ -26,23 +33,34 @@ interface Draft { base: WikiDoc | null; title: string; category: string; agent_a
 const drafts = new Map<string, Draft>();
 const draftKey = (conn: DeviceConn, path: string) => `${conn.identityKey}\u0000${path}`;
 
-interface Library { entries: WikiEntry[]; categories: WikiCategoriesPayload }
+interface Library { entries: WikiEntry[]; categories: WikiCategoriesPayload; tables: WikiTableSummary[]; tablesEnabled: boolean }
 
-/** 每台设备的目录与分类 */
+/** 每台设备的目录、分类与多维表格插件状态 */
 const LIBRARY: ResourceSpec<Library> = {
-  stale: (e) => e.type === "wiki",
+  stale: (e) => (e.type === "wiki" && !e.table_row) || (e.type === "plugin" && (!e.id || e.id === "tables")),
   async load(conn) {
     if (supports(conn, "wiki_write_v1")) {
-      const [entries, categories] = await Promise.all([conn.client.wiki(), conn.client.wikiCategories()]);
-      return { entries, categories };
+      const hasTablesCap = supports(conn, "wiki_tables_v1") === true;
+      const [entries, categories, tables, tablesEnabled] = await Promise.all([
+        conn.client.wiki(),
+        conn.client.wikiCategories(),
+        hasTablesCap ? conn.client.wikiTables().catch(() => []) : Promise.resolve([]),
+        hasTablesCap
+          ? conn.client.plugins().then((list) => {
+            const p = list.find((item) => item.id === "tables");
+            return p ? p.status === "enabled" : true;
+          }).catch(() => true)
+          : Promise.resolve(false),
+      ]);
+      return { entries, categories, tables, tablesEnabled };
     }
     const entries = (await conn.client.wiki()).map((e) => adaptLegacyWiki(e));
-    return { entries, categories: { revision: "", items: legacyWikiCategories(entries) } };
+    return { entries, categories: { revision: "", items: legacyWikiCategories(entries) }, tables: [], tablesEnabled: false };
   },
 };
 /** 每台设备各自搜索，先返回的先显示 */
 const searchSpec = (q: string): ResourceSpec<WikiHit[]> => ({
-  stale: (e) => e.type === "wiki",
+  stale: (e) => e.type === "wiki" && !e.table_row,
   load: async (conn) => {
     const r = await conn.client.wikiSearch(q);
     return r.ok ? r.result ?? [] : [];
@@ -68,7 +86,10 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     [search.sources],
   );
   const [managing, setManaging] = useState(false);
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [creatingTable, setCreatingTable] = useState(false);
   const [editing, setEditing] = useState(false);
+  const createBtnRef = useRef<HTMLButtonElement>(null);
   const md = useMedia("(min-width: 768px)");
 
   const queue = useCompanyProposals("wiki_fact");
@@ -79,6 +100,15 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     (library, conn) => workspaceView(conn).modules.includes("jobs") ? library.entries.filter((e) => !e.path.startsWith("jobs/")) : library.entries,
     (e) => e.path,
   ), [sources]);
+  const tables = useMemo(() => mergeSources(sources, (library) => library.tables, (t) => `${TABLE_PREFIX}${t.id}`), [sources]);
+  const { scoped: scopedConvs } = useMergedConvs();
+  const contactsCount = scopedConvs?.length ?? 0;
+  const contactsMatched = useMemo(() => !!dq && "联系人档案 contacts 客户".includes(dq.toLowerCase()), [dq]);
+  const tableHits = useMemo(() => {
+    if (!dq) return [];
+    const kw = dq.toLowerCase();
+    return tables.filter((t) => `${t.title} ${t.description}`.toLowerCase().includes(kw));
+  }, [tables, dq]);
   const libraryOf = (device?: DeviceKey) => sources.find((s) => s.conn.key === device)?.data ?? null;
   const groups = useMemo(
     () => groupByCategory(entries, (device) => sources.find((s) => s.conn.key === device)?.data?.categories.items ?? NO_CATEGORIES),
@@ -98,6 +128,16 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   const current = pending ? undefined : routeId ?? restored?.id;
   const conn = connections.find((c) => c.key === device);
   const identity = conn?.identityKey ?? device;
+  const tableTargetConn = useMemo(() => {
+    const canTable = (c: DeviceConn) => {
+      if (!canWriteWiki(c) || supports(c, "wiki_tables_v1") !== true) return false;
+      const lib = sources.find((s) => s.conn.key === c.key)?.data;
+      return lib ? lib.tablesEnabled : true;
+    };
+    const preferred = connections.find((c) => c.key === (conn && canWriteWiki(conn) ? device : create.defaultDevice));
+    if (preferred && canTable(preferred)) return preferred;
+    return conns.find(canTable) ?? null;
+  }, [connections, conns, conn, device, create.defaultDevice, sources]);
   useEffect(() => {
     if (!routeId || routeId === NEW_DOC || pending) return;
     lastRead.delete(identity);
@@ -115,7 +155,20 @@ export default function Wiki({ routeId }: { routeId?: string }) {
             <h1 className="mr-auto text-[15px] font-semibold">知识库</h1>
             {create.canCreate && <>
               <button type="button" className="icon-btn" aria-label="管理分类" title="管理分类" onClick={() => setManaging(true)}><Tags className="h-4 w-4" aria-hidden /></button>
-              <a className="btn-outline" href={newHref}><Plus className="h-4 w-4" aria-hidden />新建文档</a>
+              {tableTargetConn ? (
+                <button
+                  ref={createBtnRef}
+                  type="button"
+                  className="btn-outline"
+                  aria-haspopup="menu"
+                  aria-expanded={createMenuOpen}
+                  onClick={() => setCreateMenuOpen((v) => !v)}
+                >
+                  <Plus className="h-4 w-4" aria-hidden />新建<ChevronDown className="h-3.5 w-3.5 text-muted" aria-hidden />
+                </button>
+              ) : (
+                <a className="btn-outline" href={newHref}><Plus className="h-4 w-4" aria-hidden />新建文档</a>
+              )}
             </>}
           </div>
           <div className="px-3 pb-2 pt-3">
@@ -133,7 +186,38 @@ export default function Wiki({ routeId }: { routeId?: string }) {
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {dq ? <>
               <SourceErrors sources={search.sources} onRetry={(c) => void search.reload(c)} />
-              {!hits.length ? <SourceEmpty sources={search.sources} icon={<Search className="h-6 w-6" />} title="没有结果" />
+              {(tableHits.length > 0 || contactsMatched) && (
+                <ul className="mb-2 space-y-0.5">
+                  {contactsMatched && (
+                    <li>
+                      <a href={href("wiki", CONTACTS_TABLE_ROUTE, device)} aria-current={current === CONTACTS_TABLE_ROUTE ? "page" : undefined}
+                        className={cx("block w-full rounded-lg px-3 py-2 text-left transition-colors", current === CONTACTS_TABLE_ROUTE ? "bg-select" : "hover:bg-hover")}>
+                        <span className="flex items-center gap-1.5 text-[13px] font-medium leading-5">
+                          <Users className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                          <span className="min-w-0 flex-1 truncate">联系人档案</span>
+                        </span>
+                      </a>
+                    </li>
+                  )}
+                  {tableHits.map((t) => {
+                    const tid = `${TABLE_PREFIX}${t.id}`;
+                    const active = t.device === device && current === tid;
+                    return (
+                      <li key={t.refKey}>
+                        <a href={href("wiki", tid, t.device)} aria-current={active ? "page" : undefined}
+                          className={cx("block w-full rounded-lg px-3 py-2 text-left transition-colors", active ? "bg-select" : "hover:bg-hover")}>
+                          <span className="flex items-center gap-1.5 text-[13px] font-medium leading-5">
+                            <Table2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                            <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                          </span>
+                          <SourceBadge conn={t.conn} className="mt-1 max-w-full" />
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {!hits.length && !tableHits.length && !contactsMatched ? <SourceEmpty sources={search.sources} icon={<Search className="h-6 w-6" />} title="没有结果" />
                 : <ul className="space-y-0.5">
                   {hits.map((h) => (
                     <li key={h.refKey}>
@@ -149,9 +233,50 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 </ul>}
             </> : <>
               <SourceErrors sources={sources} onRetry={(c) => void reload(c)} />
-              {!entries.length
+              <section aria-label="数据表" className="mb-1">
+                <div className="mt-2 flex items-center gap-1 px-2 py-1.5 text-[12px] font-medium text-faint">
+                  <Table2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span>数据表</span>
+                  <span className="ml-auto font-normal tabular-nums">{tables.length + 1}</span>
+                </div>
+                <a href={href("wiki", CONTACTS_TABLE_ROUTE, device)} aria-current={current === CONTACTS_TABLE_ROUTE ? "page" : undefined}
+                  onClick={(e) => { if (current === CONTACTS_TABLE_ROUTE && editing) e.preventDefault(); }}
+                  className={cx("block w-full rounded-lg py-2 pl-3 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
+                    current === CONTACTS_TABLE_ROUTE ? "bg-select font-medium" : "hover:bg-hover")}>
+                  <div className="flex items-center gap-2">
+                    <Users className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate">联系人档案</span>
+                    <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">{contactsCount}</span>
+                  </div>
+                </a>
+                {tables.map((t) => {
+                  const tid = `${TABLE_PREFIX}${t.id}`;
+                  const active = t.device === device && current === tid;
+                  return (
+                    <a key={t.refKey} href={href("wiki", tid, t.device)} aria-current={active ? "page" : undefined}
+                      onClick={(e) => { if (active && editing) e.preventDefault(); }}
+                      className={cx("block w-full rounded-lg py-2 pl-3 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
+                        active ? "bg-select font-medium" : "hover:bg-hover")}>
+                      <div className="flex items-center gap-2">
+                        <Table2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                        <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                        <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">{t.row_count}</span>
+                      </div>
+                      <SourceBadge conn={t.conn} className="mt-0.5 max-w-full font-normal" />
+                    </a>
+                  );
+                })}
+              </section>
+              {!entries.length && !tables.length
                 ? <SourceEmpty sources={sources} icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
-                  {create.canCreate && <a className="btn-outline mt-1" href={newHref}>新建文档</a>}
+                  {create.canCreate && (
+                    <div className="mt-1 flex items-center justify-center gap-2">
+                      <a className="btn-outline" href={newHref}>新建文档</a>
+                      {tableTargetConn && (
+                        <button type="button" className="btn-outline" onClick={() => setCreatingTable(true)}>新建多维表格</button>
+                      )}
+                    </div>
+                  )}
                 </SourceEmpty>
                 : groups.map((g) => <CategoryGroup key={g.name} name={g.name || UNSORTED} docs={g.docs} isCurrent={isCurrent} locked={editing} flat={groups.length === 1 && !g.name} />)}
             </>}
@@ -163,9 +288,24 @@ export default function Wiki({ routeId }: { routeId?: string }) {
           {pending ? <DeviceContext.Provider value={routeDevice}>
             <CompanyQueue target="wiki_fact" data={queue} onApplied={() => void reload()} onBack={back} />
           </DeviceContext.Provider>
+            : current === CONTACTS_TABLE_ROUTE ? <Suspense fallback={<div className="flex h-full items-center justify-center text-muted"><Spinner /></div>}>
+              <ContactsView embeddedInWiki onBack={back} />
+            </Suspense>
             : current === NEW_DOC ? <NewDoc key={routeDevice} conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
             onCancel={() => go("wiki", undefined, routeDevice)} onSaved={(target, doc) => { void reload(target); go("wiki", doc.path, target.key); }} />
-            : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />
+            : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档或数据表" />
+            : isTableRoute(current) ? <DeviceContext.Provider value={device}>
+              <WikiTablePane
+                key={`${identity}:${current}`}
+                conn={conn}
+                tableId={current.slice(TABLE_PREFIX.length)}
+                categories={libraryOf(device)?.categories.items ?? NO_CATEGORIES}
+                canWrite={canWriteWiki(conn)}
+                onBack={back}
+                onChanged={() => void reload(conn)}
+                onDeleted={() => { lastRead.delete(conn.identityKey); void reload(conn); go("wiki", undefined, conn.key); }}
+              />
+            </DeviceContext.Provider>
             : <DeviceContext.Provider value={device}>
               <DocPane key={`${identity}:${current}`} conn={conn} path={current} categories={libraryOf(device)?.categories.items ?? NO_CATEGORIES}
                 canWrite={canWriteWiki(conn)} onEditingChange={setEditing} onBack={back} onChanged={() => void reload(conn)} />
@@ -175,6 +315,26 @@ export default function Wiki({ routeId }: { routeId?: string }) {
       {managing && <CategoryDialog preferred={conn && canWriteWiki(conn) ? device : create.defaultDevice} sources={sources}
         onRetry={(c) => void reload(c)} onClose={() => setManaging(false)}
         onSaved={(target, categories) => { update(target, (library) => ({ ...library, categories })); void reload(target); setManaging(false); }} />}
+      {createMenuOpen && tableTargetConn && (
+        <Floating anchor={createBtnRef.current} onClose={() => setCreateMenuOpen(false)} width={184} label="新建知识库内容">
+          <div role="menu" className="space-y-0.5">
+            <MenuItem icon={FileText} onClick={() => { setCreateMenuOpen(false); go("wiki", NEW_DOC, create.defaultDevice); }}>新建文档</MenuItem>
+            <MenuItem icon={Table2} onClick={() => { setCreateMenuOpen(false); setCreatingTable(true); }}>新建多维表格</MenuItem>
+          </div>
+        </Floating>
+      )}
+      {creatingTable && tableTargetConn && (
+        <NewTableModal
+          conn={tableTargetConn}
+          categories={libraryOf(tableTargetConn.key)?.categories.items ?? NO_CATEGORIES}
+          onClose={() => setCreatingTable(false)}
+          onCreated={(t) => {
+            setCreatingTable(false);
+            void reload(tableTargetConn);
+            go("wiki", `${TABLE_PREFIX}${t.id}`, tableTargetConn.key);
+          }}
+        />
+      )}
     </div>
   );
 }

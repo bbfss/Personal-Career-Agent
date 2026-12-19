@@ -10,7 +10,8 @@ import type {
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, AgentVersionCreate, AgentVersionPut, Plugin, Skill, SkillCreate, SkillPatch,
-  SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
+  SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit, WikiSyncApplyResult, WikiSyncOp, WikiSyncOpsPayload,
+  WikiTable, WikiTableCreate, WikiTableMetaPatch, WikiTableRow, WikiTableSummary,
   WorkspaceInfo, WorkspacePatch,
   UpdateApplyRequest, UpdateJob, UpdateSnapshot,
   BossAckResult, BossFeed, BossAlert, ConflictChoice, ProposalAcceptAll, ProposalCategory, Proposal, ProposalEvidenceRecord, ProposalScope, ProposalStatus, ProposalTarget, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
@@ -476,6 +477,31 @@ export function createApiClient(options: ClientOptions) {
     wikiCategories: () => req<WikiCategoriesPayload>("GET", "/api/wiki/categories"),
     updateWikiCategories: (body: WikiCategoriesPut) => req<WikiCategoriesPayload>("PUT", "/api/wiki/categories", body),
     wikiSearch: (q: string, top_k?: number) => req<{ ok: boolean; result: WikiHit[] }>("GET", `/api/wiki/search${qs({ q, top_k })}`),
+    wikiSyncOps: (since?: number, limit?: number) => req<WikiSyncOpsPayload>("GET", `/api/wiki/sync/ops${qs({ since, limit })}`),
+    wikiSyncApply: (ops: WikiSyncOp[]) => req<WikiSyncApplyResult>("POST", "/api/wiki/sync/apply", { ops }),
+    wikiTables: () => req<WikiTableSummary[]>("GET", "/api/wiki/tables"),
+    wikiTable: (id: string) => req<WikiTable>("GET", `/api/wiki/tables/${enc(id)}`),
+    createWikiTable: (body: WikiTableCreate) => req<WikiTable>("POST", "/api/wiki/tables", body),
+    patchWikiTable: (id: string, body: WikiTableMetaPatch) => req<WikiTable>("PATCH", `/api/wiki/tables/${enc(id)}`, body),
+    deleteWikiTable: (id: string, rev: string) => req<{ ok: boolean; id: string }>("DELETE", `/api/wiki/tables/${enc(id)}${qs({ rev })}`),
+    upsertWikiTableView: (id: string, body: { revision?: string; view: Record<string, unknown> }) =>
+      req<WikiTable & { view: import("./table").TableView }>("POST", `/api/wiki/tables/${enc(id)}/views`, body),
+    patchWikiTableView: (id: string, viewId: string, body: { revision?: string; view: Record<string, unknown> }) =>
+      req<WikiTable & { view: import("./table").TableView }>("PATCH", `/api/wiki/tables/${enc(id)}/views/${enc(viewId)}`, body),
+    deleteWikiTableView: (id: string, viewId: string, rev?: string) =>
+      req<WikiTable>("DELETE", `/api/wiki/tables/${enc(id)}/views/${enc(viewId)}${qs({ rev })}`),
+    createWikiTableField: (id: string, body: { revision: string; field: Partial<FieldSpec> }) =>
+      req<WikiTable & { created: FieldSpec }>("POST", `/api/wiki/tables/${enc(id)}/fields`, body),
+    patchWikiTableField: (id: string, name: string, body: { revision: string; changes: Record<string, unknown>; replacements?: Record<string, string | null> }) =>
+      req<WikiTable>("PATCH", `/api/wiki/tables/${enc(id)}/fields/${enc(name)}`, body),
+    deleteWikiTableField: (id: string, name: string, rev: string) =>
+      req<WikiTable>("DELETE", `/api/wiki/tables/${enc(id)}/fields/${enc(name)}${qs({ rev })}`),
+    createWikiTableRow: (id: string, body: { values: Record<string, unknown>; contact_id?: string | null; body?: string }) =>
+      req<{ row: WikiTableRow; revision: string; table_id: string }>("POST", `/api/wiki/tables/${enc(id)}/rows`, body),
+    patchWikiTableRow: (id: string, rowId: string, body: { values: Record<string, unknown>; contact_id?: string | null; body?: string; expected?: Record<string, unknown> }) =>
+      req<{ row: WikiTableRow; revision: string; table_id: string }>("PATCH", `/api/wiki/tables/${enc(id)}/rows/${enc(rowId)}`, body),
+    deleteWikiTableRow: (id: string, rowId: string) =>
+      req<{ ok: boolean; id: string; revision: string }>("DELETE", `/api/wiki/tables/${enc(id)}/rows/${enc(rowId)}`),
     skills: () => req<SkillSummary[]>("GET", "/api/skills"),
     skill: (id: string) => req<Skill>("GET", `/api/skills/${enc(id)}`),
     createSkill: (body: SkillCreate) => req<Skill>("POST", "/api/skills", body),

@@ -1628,3 +1628,113 @@ def test_archive_legacy_learning_once(tmp_path):
         assert {row["id"] for row in store.open_proposal_titles()} == set(keep)
     finally:
         store._db.close()
+
+
+def test_proposing_playbook_rule_attaches_verified_examples_and_actions(client):
+    """proposing 产出的 playbook_rule 必须对齐 experience.py：带真实脱敏 examples/actions，并拦截编造与敏感示例。"""
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Staff(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+
+    # 1) 模型直接给出合法 examples + actions → 完整写入 playbook_rules.json 与 playbook.md
+    a_struct = _seed_annotation(
+        S.store, S.ws, contact_id="ex-c1", persona_id=pid,
+        user_text="下雨跑单好累啊",
+        rejected="下雨天跑单确实挺辛苦的",
+        chosen="下雨天确实累，实在跑不动先歇会儿，骑车慢点安全第一",
+        comment="规则：遇下雨或喊累时自然关心休息和安全",
+    )
+    # 2) 模型只给基础 situation + action（漏填 examples）且试图编造假 examples → 自动丢弃假例并回填真实脱敏问答
+    a_auto = _seed_annotation(
+        S.store, S.ws, contact_id="ex-c2", persona_id=pid,
+        user_text="我到站点门口了",
+        rejected="请问您的姓名是？我先帮您登记一下",
+        chosen="直接进来就行",
+        comment="规则：到了门口直接让进来",
+    )
+    # 3) chosen 含敏感承诺/脱敏占位符 → 不得写入 examples，但规则本身仍可成立
+    a_sensitive = _seed_annotation(
+        S.store, S.ws, contact_id="ex-c3", persona_id=pid,
+        user_text="今天手机打不通怎么办",
+        rejected="我也不清楚",
+        chosen="你打我私人电话 13800138000 联系我",
+        comment="规则：遇联络异常引导站内联系",
+    )
+
+    def _llm(messages):
+        req = json.loads(messages[1]["content"])
+        assert "available_tools" in req["workspace_inventory"]
+        out = []
+        for a in req["annotations"]:
+            aid = a["annotation_id"]
+            if aid == a_struct["id"]:
+                out.append({
+                    "annotation_id": aid, "verdict": "attributed", "confidence": 0.95,
+                    "observed_error": "回复过于干冷", "evidence": [{"from": "comment", "quote": "自然关心休息和安全"}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {
+                        "scene": "日常跑单关怀",
+                        "condition": "骑手随口说累或遇下雨",
+                        "situation": "骑手随口说累或遇下雨",
+                        "action": "先接住情绪再自然叮嘱休息和骑行安全",
+                        "examples": [{
+                            "context_summary": "日常跟进新人跑单情况",
+                            "customer": "下雨跑单好累啊",
+                            "reply": "下雨天确实累，实在跑不动先歇会儿，骑车慢点安全第一",
+                        }],
+                        "actions": [{"type": "reply", "instruction": "用1到2句家常短话关心休息和雨天安全"}],
+                    },
+                })
+            elif aid == a_auto["id"]:
+                out.append({
+                    "annotation_id": aid, "verdict": "attributed", "confidence": 0.95,
+                    "observed_error": "门口反问盘查", "evidence": [{"from": "comment", "quote": "到了门口直接让进来"}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {
+                        "situation": "对方确认已到门口",
+                        "action": "直接让对方进来，不重复登记",
+                        "examples": [{
+                            "context_summary": "编造场景",
+                            "customer": "编造的假问题",
+                            "reply": "编造的假回复",
+                        }],
+                        "actions": [{"type": "tool", "name": "nonexistent_tool", "instruction": "非法工具", "branches": []}],
+                    },
+                })
+            elif aid == a_sensitive["id"]:
+                out.append({
+                    "annotation_id": aid, "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "未引导正确联系", "evidence": [{"from": "comment", "quote": "遇联络异常引导站内联系"}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {
+                        "situation": "对方反映联络异常",
+                        "action": "引导通过站点常用渠道联系处理",
+                    },
+                })
+        return {"items": out}
+
+    run = proposing.run_proposals(
+        S.store, S.ws, pid, llm_fn=_llm, available_tools={"search_wiki", "send_message"},
+    )
+    assert run["status"] == "done"
+
+    rules = personas.read_json(pid, ver, "playbook_rules.json", default=[])
+    by_sit = {r["situation"]: r for r in rules}
+    pb_md = personas.get(pid, full=True, version=ver)["playbook"]
+
+    r1 = by_sit["骑手随口说累或遇下雨"]
+    assert r1["examples"][0]["customer"] == "下雨跑单好累啊"
+    assert r1["examples"][0]["reply"] == "下雨天确实累，实在跑不动先歇会儿，骑车慢点安全第一"
+    assert r1["actions"] == [{"type": "reply", "instruction": "用1到2句家常短话关心休息和雨天安全"}]
+    assert "examples：" in pb_md and "actions：" in pb_md
+
+    r2 = by_sit["对方确认已到门口"]
+    assert "编造" not in json.dumps(r2, ensure_ascii=False)
+    assert r2["examples"][0]["customer"] == "我到站点门口了"
+    assert r2["examples"][0]["reply"] == "直接进来就行"
+    assert "actions" not in r2  # 非法工具 actions 被自动剔除
+
+    r3 = by_sit["对方反映联络异常"]
+    assert not r3.get("examples")  # 含手机号/脱敏占位符不得写入 examples
+    assert "13800138000" not in pb_md

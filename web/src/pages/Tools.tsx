@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Table2, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
 import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { getCachedChannels, invalidateChannelsCache, isChannelsCacheFresh, setCachedChannels, useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceIcon, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
@@ -34,6 +34,7 @@ const ICONS: Record<string, LucideIcon> = {
   knowledge: BookOpen, rider: Users, communication: MessagesSquare, map: MapPin,
   calendar: CalendarDays, email: Mail, channel: Globe, model: Server, mcp: Workflow, workflow: MessagesSquare,
 };
+const BUILTIN_ICONS: Record<string, LucideIcon> = { knowledge: BookOpen, tables: Table2 };
 const STATUS = { enabled: "已启用", disabled: "未启用", needs_auth: "需要授权", error: "出错" };
 
 /** 设备作用域：返回的检查函数在设备或连接代次变化后为 false，避免异步结果串到别的设备 */
@@ -151,9 +152,11 @@ const typeOf = (s: JsonSchema): string => {
 function PluginIcon({ plugin, targetConn }: { plugin: Plugin; targetConn?: DeviceConn }) {
   const img = useImageSrc(plugin.icon, targetConn);
   if (brandOf(plugin.id)) return <ChannelMark id={plugin.id} size={36} muted={plugin.status !== "enabled"} />;
-  const Icon = ICONS[plugin.category] ?? Plug;
+  const BuiltinIcon = plugin.kind === "builtin" ? BUILTIN_ICONS[plugin.id] : undefined;
+  const Icon = BuiltinIcon ?? ICONS[plugin.category] ?? Plug;
   return <span aria-hidden className="plugin-icon">
     {img.ok ? <img src={img.src} alt="" width={22} height={22} className="rounded object-contain" onError={img.onError} />
+      : BuiltinIcon ? <BuiltinIcon className="h-[19px] w-[19px]" />
       : plugin.icon && !img.isUrl ? <span>{plugin.icon}</span> : <Icon className="h-[19px] w-[19px]" />}
   </span>;
 }

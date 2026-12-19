@@ -12,6 +12,7 @@ import yaml
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import wiki_sync, wiki_tables
 from .workspace import Doc, coerce, dump_doc, dump_wiki, parse_wiki
 from .workspace_files import Problem, atomic, commit, local_path, revision, sha
 from .workspace_config import SYSTEM_FIELDS, config
@@ -172,9 +173,9 @@ def schema_info(s, fields=None, rev=None):
     fields = s.ws.client_schema() if fields is None else fields
     rider = s.ws.preset == "rider"
     primary = (
-        ("name", "phone", "channel", "stage", "city", "district", "address", "intended_job", "interview_at", "interview_location", "next_followup")
+        ("name", "nickname", "phone", "channel", "stage", "city", "district", "address", "intended_job", "interview_at", "interview_location", "next_followup")
         if rider
-        else ("name", "phone", "channel", "stage")
+        else ("name", "nickname", "phone", "channel", "stage")
     )
     table_defaults = (
         ("stage", "city", "intended_job", "has_ebike", "health_cert", "next_followup")
@@ -341,6 +342,7 @@ def patch_field(name: str, request: Request, body: ChangeField):
         if (
             (name == "id" and (new.get("editable") or new.get("hidden")))
             or (name == "name" and (new.get("hidden") or not new.get("editable", True) or ("required" in changes and not new.get("required"))))
+            or (name == "nickname" and (new.get("hidden") or new.get("editable")))
             or (name == "channel" and (new.get("hidden") or new.get("editable") or "options" in changes))
         ):
             raise Problem("系统字段配置无效")
@@ -553,7 +555,26 @@ def categories(ws):
     return [dict(id=n, name=n) for n in names]
 
 
-def write_wiki(s, doc, changes, receipt_path=None, body=None):
+def _wiki_actor_label(request: Request, s) -> str:
+    remote = request.scope.get("extensions", {}).get("pca.remote") if hasattr(request, "scope") else None
+    if isinstance(remote, dict):
+        label = str(remote.get("label") or remote.get("client_label") or "").strip()
+        if label:
+            return label
+    _, name = wiki_sync.device_identity(s)
+    return name
+
+
+def _schedule_wiki_push(s, op: dict[str, Any] | None) -> None:
+    if not op:
+        return
+    conn = getattr(s, "connector", None)
+    fn = getattr(conn, "schedule_wiki_push", None)
+    if callable(fn):
+        fn(op)
+
+
+def write_wiki(s, doc, changes, receipt_path=None, body=None, *, action: str = "update", actor: str = "本机"):
     if (
         "category" in changes
         and changes["category"]
@@ -572,42 +593,121 @@ def write_wiki(s, doc, changes, receipt_path=None, body=None):
     writes = [(doc.path, text)]
     save_receipt(writes, receipt_path, body, result)
     commit(s.ws.root, writes)
-    s.store.publish(dict(type="wiki", path=result["path"]))
+    is_private = doc.meta.get("agent_access") is False
+    op = None
+    if hasattr(s.store, "record_wiki_op"):
+        op = wiki_sync.record_local_op(
+            s,
+            action,
+            result["path"],
+            title=str(result.get("title") or ""),
+            content=text,
+            actor=actor,
+        )
+    if hasattr(s.store, "add_wiki_change"):
+        s.store.add_wiki_change(
+            action,
+            result["path"],
+            title=str(result.get("title") or ""),
+            actor=actor,
+            is_private=is_private,
+        )
+    ev: dict[str, Any] = dict(
+        type="wiki",
+        path=result["path"],
+        action=action,
+        actor=actor,
+        origin_device=op["origin_device"] if op else wiki_sync.device_identity(s)[0],
+        origin_name=op["origin_name"] if op else actor,
+    )
+    if op:
+        ev["op_id"] = op["op_id"]
+    if not is_private:
+        ev["title"] = str(result.get("title") or "")
+    s.store.publish(ev)
+    _schedule_wiki_push(s, op)
     return result
 
 
 @router.post("/wiki/doc")
 def create_doc(request: Request, body: CreateDoc):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         path, previous = receipt(s.ws, "wiki", body)
         if previous:
             return previous
         doc = Doc(safe_path(s.ws, uuid4().hex + ".md", write=True))
-        return write_wiki(s, doc, body.model_dump(exclude={"request_id"}), path, body)
+        return write_wiki(s, doc, body.model_dump(exclude={"request_id"}), path, body, action="create", actor=actor)
 
 
 @router.put("/wiki/doc")
 def update_doc(request: Request, body: UpdateDoc):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         doc = wiki_doc(s.ws, body.path, write=True)
         check(body.revision, revision(doc.path))
-        return write_wiki(s, doc, body.model_dump(exclude={"revision", "path"}, exclude_unset=True))
+        return write_wiki(s, doc, body.model_dump(exclude={"revision", "path"}, exclude_unset=True), action="update", actor=actor)
 
 
 @router.delete("/wiki/doc")
 def delete_doc(request: Request, path: str, rev: str):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         doc = wiki_doc(s.ws, path, write=True)
         check(rev, revision(doc.path))
         rel = doc.path.relative_to(s.ws.wiki_dir).as_posix()
+        title = str(doc.meta.get("title") or doc.path.stem)
+        is_private = doc.meta.get("agent_access") is False
         trash = local_path(s.ws.root, Path(".trash") / uuid4().hex / rel)
         trash.parent.mkdir(parents=True, exist_ok=True)
         doc.path.replace(trash)
-        s.store.publish(dict(type="wiki", path=rel, deleted=True))
+        op = None
+        if hasattr(s.store, "record_wiki_op"):
+            op = wiki_sync.record_local_op(s, "delete", rel, title=title, content=None, actor=actor)
+        if hasattr(s.store, "add_wiki_change"):
+            s.store.add_wiki_change("delete", rel, title=title, actor=actor, is_private=is_private)
+        ev: dict[str, Any] = dict(
+            type="wiki",
+            path=rel,
+            action="delete",
+            actor=actor,
+            origin_device=op["origin_device"] if op else wiki_sync.device_identity(s)[0],
+            origin_name=op["origin_name"] if op else actor,
+            deleted=True,
+        )
+        if op:
+            ev["op_id"] = op["op_id"]
+        if not is_private:
+            ev["title"] = title
+        s.store.publish(ev)
+        _schedule_wiki_push(s, op)
         return dict(ok=True, path=rel)
+
+
+class WikiSyncApplyBody(Body):
+    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+
+
+@router.get("/wiki/sync/ops")
+def list_wiki_sync_ops(request: Request, since: float = 0.0, limit: int = 500):
+    s = state(request)
+    with s.ws.transaction():
+        wiki_sync.bootstrap_local_wiki_ops(s)
+    did, dname = wiki_sync.device_identity(s)
+    return {
+        "device_id": did,
+        "device_name": dname,
+        "ops": s.store.list_wiki_ops(since=since, limit=limit),
+    }
+
+
+@router.post("/wiki/sync/apply")
+def apply_wiki_sync_ops(request: Request, body: WikiSyncApplyBody):
+    s = state(request)
+    return wiki_sync.apply_remote_ops(s, body.ops)
 
 
 @router.get("/wiki/categories")
@@ -637,9 +737,10 @@ def update_categories(request: Request, body: Categories):
         if any(k not in removed or v not in ids | {""} for k, v in body.moves.items()):
             raise Problem("分类迁移目标无效")
         docs = [d for d in ws.wiki_docs() if d.meta.get("category") in removed]
-        counts = Counter(d.meta["category"] for d in docs)
+        tables_in_removed = [t for t in wiki_tables.list_tables(ws, actor="human") if t.get("category") in removed]
+        counts = Counter(d.meta["category"] for d in docs) + Counter(t["category"] for t in tables_in_removed)
         if counts.keys() - body.moves.keys():
-            raise Problem("分类中仍有文档", "CATEGORY_IN_USE", 409, counts=counts, revision=current["revision"])
+            raise Problem("分类中仍有文档或数据表", "CATEGORY_IN_USE", 409, counts=counts, revision=current["revision"])
         writes = []
         for d in docs:
             safe_path(ws, d.path.relative_to(ws.wiki_dir).as_posix(), write=True)
@@ -647,5 +748,331 @@ def update_categories(request: Request, body: Categories):
             writes.append((d.path, dump_wiki(d)))
         writes.append((categories_path(ws), dump(dict(categories=items))))
         commit(ws.root, writes)
+        if tables_in_removed:
+            actor = _wiki_actor_label(request, s)
+            for item in wiki_tables.migrate_table_categories(ws, body.moves):
+                wiki_sync.publish_table_mutation(
+                    ws,
+                    s.store,
+                    item["id"],
+                    action="update",
+                    title=item["title"],
+                    is_private=not item["agent_access"],
+                    actor=actor,
+                    state=s,
+                )
         s.store.publish(dict(type="wiki", categories=True))
         return get_categories(request)
+
+
+# ==================== 知识库多维数据表（Wiki Tables / Bases） ====================
+
+
+class WikiTableCreate(Body):
+    id: str | None = None
+    title: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=300)
+    category: str = ""
+    agent_access: bool = True
+    fields: list[dict[str, Any]] = Field(default_factory=list)
+    views: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WikiTableMetaPatch(Revision):
+    title: str | None = Field(default=None, min_length=1, max_length=60)
+    description: str | None = Field(default=None, max_length=300)
+    category: str | None = None
+    agent_access: bool | None = None
+
+
+class WikiTableViewBody(Body):
+    revision: str | None = None
+    view: dict[str, Any] = Field(default_factory=dict)
+
+
+class WikiTableRowCreate(Body):
+    values: dict[str, Any] = Field(default_factory=dict)
+    contact_id: str | None = None
+    body: str | None = None
+
+
+class WikiTableRowPatch(Body):
+    values: dict[str, Any] = Field(default_factory=dict)
+    contact_id: str | None = None
+    body: str | None = None
+    expected: dict[str, Any] | None = None
+
+
+@router.get("/wiki/table-plugins")
+def get_wiki_table_plugins():
+    return wiki_tables.TABLE_PLUGINS_MANIFEST
+
+
+@router.get("/wiki/tables")
+def list_wiki_tables(request: Request):
+    return wiki_tables.list_tables(state(request).ws, actor="human")
+
+
+@router.post("/wiki/tables")
+def create_wiki_table(request: Request, body: WikiTableCreate):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    created = wiki_tables.create_table(
+        s.ws,
+        title=body.title,
+        description=body.description,
+        category=body.category,
+        agent_access=body.agent_access,
+        fields=body.fields,
+        views=body.views,
+        table_id=body.id,
+    )
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        created["id"],
+        action="create",
+        title=created["title"],
+        is_private=not created["agent_access"],
+        actor=actor,
+        state=s,
+    )
+    return created
+
+
+@router.get("/wiki/tables/{table_id}")
+def get_wiki_table(table_id: str, request: Request):
+    table = wiki_tables.get_table(state(request).ws, table_id, actor="human")
+    if table is None:
+        raise Problem("数据表不存在", "NOT_FOUND", 404)
+    return table
+
+
+@router.patch("/wiki/tables/{table_id}")
+def patch_wiki_table(table_id: str, request: Request, body: WikiTableMetaPatch):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.update_table_meta(
+        s.ws,
+        table_id,
+        revision_str=body.revision,
+        title=body.title,
+        description=body.description,
+        category=body.category,
+        agent_access=body.agent_access,
+    )
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}")
+def delete_wiki_table(table_id: str, rev: str, request: Request):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    res = wiki_tables.delete_table(s.ws, table_id, revision_str=rev)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="delete",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        state=s,
+    )
+    return {"ok": True, "id": table_id}
+
+
+@router.post("/wiki/tables/{table_id}/views")
+def upsert_wiki_table_view(table_id: str, request: Request, body: WikiTableViewBody):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.upsert_view(s.ws, table_id, body.view, revision_str=body.revision)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
+@router.patch("/wiki/tables/{table_id}/views/{view_id}")
+def patch_wiki_table_view(table_id: str, view_id: str, request: Request, body: WikiTableViewBody):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.upsert_view(s.ws, table_id, body.view, view_id=view_id, revision_str=body.revision)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}/views/{view_id}")
+def delete_wiki_table_view(table_id: str, view_id: str, request: Request, rev: str | None = None):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.delete_view(s.ws, table_id, view_id, revision_str=rev)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
+@router.post("/wiki/tables/{table_id}/fields")
+def add_wiki_table_field(table_id: str, request: Request, body: CreateField):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.add_field(s.ws, table_id, body.field, revision_str=body.revision)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
+    return updated
+
+
+@router.patch("/wiki/tables/{table_id}/fields/{field_name}")
+def patch_wiki_table_field(table_id: str, field_name: str, request: Request, body: ChangeField):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.update_field(
+        s.ws,
+        table_id,
+        field_name,
+        body.changes,
+        revision_str=body.revision,
+        replacements=body.replacements,
+    )
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}/fields/{field_name}")
+def delete_wiki_table_field(table_id: str, field_name: str, rev: str, request: Request):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.delete_field(s.ws, table_id, field_name, revision_str=rev)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
+    return updated
+
+
+@router.post("/wiki/tables/{table_id}/rows")
+def add_wiki_table_row(table_id: str, request: Request, body: WikiTableRowCreate):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    res = wiki_tables.add_row(s.ws, table_id, body.values, actor="human", contact_id=body.contact_id, body=body.body)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"row": res["row"], "revision": res["revision"], "table_id": res["table_id"]}
+
+
+@router.patch("/wiki/tables/{table_id}/rows/{row_id}")
+def patch_wiki_table_row(table_id: str, row_id: str, request: Request, body: WikiTableRowPatch):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    res = wiki_tables.update_row(
+        s.ws,
+        table_id,
+        row_id,
+        body.values,
+        actor="human",
+        contact_id=body.contact_id,
+        update_contact_id="contact_id" in body.model_fields_set,
+        body=body.body,
+        update_body="body" in body.model_fields_set,
+        expected=body.expected,
+    )
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"row": res["row"], "revision": res["revision"], "table_id": res["table_id"]}
+
+
+@router.delete("/wiki/tables/{table_id}/rows/{row_id}")
+def delete_wiki_table_row(table_id: str, row_id: str, request: Request):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    res = wiki_tables.delete_row(s.ws, table_id, row_id)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"ok": True, "id": row_id, "revision": res["revision"]}

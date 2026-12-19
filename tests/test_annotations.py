@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent_loop, annotations, distill, learning, llm, proposing
+from core import agent_loop, annotations, llm, offline_learning, online_learning, proposing
 from core.channels_adapter import build_channels
 from core.server import create_app
 from core.store import Store
@@ -256,7 +256,7 @@ def test_turn_metadata_tool_trace_and_legacy_turn_inference(client, monkeypatch)
     assert run["status"] == "no_change"
     assert S.store.list_proposals(run_id=run["id"]) == []
     S.store.add_message(cid, "human", "我来帮您确认名额")
-    dialog = distill._dialog(S.store, cid, [], str)
+    dialog = offline_learning._dialog(S.store, cid, [], str)
     assert [t["text"] for t in dialog if t["role"] == "staff"] == ["我来帮您确认名额"]
 
     # 纠正与回放冻结的轮次快照应关联 tool_trace
@@ -614,7 +614,7 @@ def test_correction_blocked_while_turn_inflight(client, monkeypatch):
 
     monkeypatch.setattr("core.channels_adapter.WebChannel.send_one_text", gated_send_one)
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("不收押金", "带身份证就能面试"))
-    monkeypatch.setattr(learning, "ask", lambda *a, **kw: pytest.fail("in-flight turns must not reach the model"))
+    monkeypatch.setattr(online_learning, "ask", lambda *a, **kw: pytest.fail("in-flight turns must not reach the model"))
 
     worker = threading.Thread(target=agent_loop.run_turn, args=(_ctx(client, cid), cid, True))
     worker.start()

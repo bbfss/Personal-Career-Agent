@@ -10,7 +10,7 @@ import type { ClientSchemaPayload, FieldAiAccess, FieldOrderItem, FieldPlacement
 
 // ---------------------------------------------------------------- 能力协商
 
-export type Capability = "workspace_v1" | "client_schema_v1" | "contact_expect_v1" | "wiki_write_v1" | "status_auto_reply_v1" | "agent_versions_v1" | "boss_feed_v1" | "assistant_v1";
+export type Capability = "workspace_v1" | "client_schema_v1" | "contact_expect_v1" | "wiki_write_v1" | "wiki_sync_v1" | "wiki_tables_v1" | "status_auto_reply_v1" | "agent_versions_v1" | "boss_feed_v1" | "assistant_v1";
 /** 尚未取得 env/info 时返回 null：未知不等于不支持 */
 export const supports = (conn: Pick<DeviceConn, "info"> | undefined, cap: Capability): boolean | null =>
   conn?.info ? (conn.info.capabilities ?? []).includes(cap) : null;
@@ -349,10 +349,10 @@ export function scopeTitle(conns: DeviceConn[]): string {
 
 // ---------------------------------------------------------------- 字段
 
-const SYSTEM_FIELDS = new Set(["id", "name", "phone", "channel", "stage", "tags"]);
+const SYSTEM_FIELDS = new Set(["id", "name", "nickname", "phone", "channel", "stage", "tags"]);
 export const isSystemField = (f: FieldSpec): boolean => f.system ?? SYSTEM_FIELDS.has(f.name);
 /** 始终启用的字段 */
-export const canHideField = (f: FieldSpec): boolean => !["id", "name", "channel"].includes(f.name);
+export const canHideField = (f: FieldSpec): boolean => !["id", "name", "nickname", "channel"].includes(f.name);
 export const placementOf = (f: FieldSpec) => f.placement ?? "more";
 export const fieldLabel = (fields: readonly FieldSpec[] | undefined, name: string): string =>
   fields?.find((f) => f.name === name)?.label ?? name;

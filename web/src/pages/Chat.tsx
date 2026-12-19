@@ -160,7 +160,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
     catch (e) { toast(errText(e), "error"); }
     finally { setStatusBusy(false); }
   };
-  const name = String(contact?.meta.name ?? fallbackName ?? id);
+  const name = String(contact?.meta.name || contact?.meta.nickname || fallbackName || id);
   const owner = resolveAgent(agents, contact?.conversation.agent_id);
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];

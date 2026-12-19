@@ -29,6 +29,13 @@ BOSS_MEMORY_UPDATE_HEADER = (
 )
 BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 
+WIKI_CATALOG_HEADER = (
+    "<wiki-catalog>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
+    "以下是当前可查阅的知识库文档目录（仅列标题，按需调用 search_wiki 查阅正文）："
+)
+WIKI_CATALOG_FOOTER = "</wiki-catalog>"
+
 _PUNCT_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
 _TRIVIAL_QUERIES = frozenset({
     "你好", "您好", "哈喽", "嗨", "hi", "hello", "hey",
@@ -64,6 +71,7 @@ def render_turn_context(
     preset: str = "rider",
     contact_profile_update: str = "",
     boss_memory_update: str = "",
+    wiki_catalog: str = "",
     reply_rhythm: str = "",
     turn_instruction: str = "",
 ) -> str:
@@ -73,6 +81,7 @@ def render_turn_context(
     header = CONTACT_PROFILE_UPDATE_HEADER_GENERAL if preset == "general" else CONTACT_PROFILE_UPDATE_HEADER
     profile_update = contact_profile_update.strip()
     memory_update = boss_memory_update.strip()
+    catalog = wiki_catalog.strip()
     rhythm = reply_rhythm.strip()
     instruction = turn_instruction.strip()
 
@@ -86,6 +95,11 @@ def render_turn_context(
         (
             f"{BOSS_MEMORY_UPDATE_HEADER}\n{escape_prompt_text(memory_update)}\n{BOSS_MEMORY_UPDATE_FOOTER}"
             if (is_internal and memory_update)
+            else ""
+        ),
+        (
+            f"{WIKI_CATALOG_HEADER}\n{escape_prompt_text(catalog)}\n{WIKI_CATALOG_FOOTER}"
+            if catalog
             else ""
         ),
         f"<reply-rhythm>\n{rhythm}\n</reply-rhythm>" if rhythm else "",

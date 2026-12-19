@@ -139,7 +139,7 @@ def _route(ctx: ToolContext, mode: str, origin: str, destination: str, city: str
         "调用高德地图查询地址、周边和通勤。用于：把骑手说的地址转成坐标（geocode）、坐标转地址（reverse_geocode）、"
         "搜某地点或站点（search_poi）、查某坐标周边（around，如附近的地铁站、电动车维修点）、"
         "算两地距离（distance）、规划通勤路线和时长（route）。"
-        "只是想按距离挑岗位时直接用 check_job_available（它会自己算距离），不必先调这个。"
+        "需要比较多个地点的距离或规划路线时，先用 search_wiki 查出各地点的地址或坐标，再填入本工具（geocode / distance / route）计算。"
         "坐标格式均为 '经度,纬度'，如 '120.1551,30.2741'。"
     ),
     parameters={

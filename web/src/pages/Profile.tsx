@@ -115,7 +115,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   if (!contact) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
 
   const { meta, conversation } = contact;
-  const name = String(meta.name ?? contact.id);
+  const name = String(meta.name || meta.nickname || contact.id);
   const phone = String(meta.phone ?? "");
   const interviewAt = hasInterview ? String(meta.interview_at ?? "") : "";
   const interviewLocation = hasInterview ? String(meta.interview_location ?? "") : "";

@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from .workspace_config import config
+from .workspace_config import NICKNAME_FIELD, config
 from .workspace_files import recover
 
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
@@ -36,7 +36,7 @@ DOMAIN_SENSITIVE_KEYWORDS = (
     "返现", "违约金", "免费", "免押", "包吃", "包住", "借支", "奖励", "结算", "优惠", "减免",
 )
 
-# 岗位头部字段（check_job_available 依赖这些名字）
+# 岗位头部字段（知识库检索与岗位页使用这些名字）
 JOB_FIELDS = {
     "id": "岗位编号", "title": "岗位名称", "company": "合作方/站点", "city": "城市", "district": "区县",
     "address": "工作地点", "location": "经纬度 'lng,lat'（可空，空时按 address 地理编码）",
@@ -138,7 +138,8 @@ class Workspace:
     def wiki_path(self, rel: str, *, write=False, allow_jobs=False) -> Path:
         parts = rel.split("/")
         if (not rel.endswith(".md") or chr(92) in rel or ":" in rel or any(ord(c) < 32 or ord(c) == 127 for c in rel)
-                or any(not p or p.startswith(".") for p in parts) or (write and not allow_jobs and parts[0] == "jobs")):
+                or any(not p or p.startswith(".") for p in parts) or parts[0] == "_tables"
+                or (write and not allow_jobs and parts[0] == "jobs")):
             raise ValueError("非法或只读的知识库路径")
         path = self.wiki_dir
         for part in parts:
@@ -327,7 +328,11 @@ class Workspace:
         with self.transaction():
             p = self.clients_dir / "_schema.yaml"
             data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
-            return list((data or {}).get("fields", []))
+            fields = list((data or {}).get("fields", []))
+            if fields and not any(isinstance(f, dict) and f.get("name") == "nickname" for f in fields):
+                idx = next((i + 1 for i, f in enumerate(fields) if isinstance(f, dict) and f.get("name") == "name"), 1)
+                fields.insert(min(idx, len(fields)), dict(NICKNAME_FIELD))
+            return fields
 
     def client_path(self, client_id: str) -> Path:
         if not re.fullmatch(r"[\w\-.]+", client_id) or client_id.startswith("."):
@@ -397,6 +402,18 @@ class Workspace:
                 doc.body = (body + ("\n\n## 变更记录\n" if "## 变更记录" not in body else "\n") + log + "\n")
                 write_doc(doc)
             return doc
+
+    def set_client_system_field(self, client_id: str, key: str, value: Any) -> bool:
+        """同步写入受信任的系统只读档案字段（如渠道昵称），值未变时不写盘也不刷变更记录。"""
+        with self.transaction():
+            doc = self.client(client_id)
+            if doc is None:
+                return False
+            if doc.meta.get(key) == value:
+                return False
+            doc.meta[key] = value
+            write_doc(doc)
+            return True
 
     def safe_file(self, rel: str) -> Path:
         """send_file 只能发送 files/ 目录内的文件。"""
@@ -624,7 +641,11 @@ def text_references_private_wiki(
     tool_trace: Any = None,
     trajectory: Any = None,
 ) -> bool:
-    """判断草稿/标注材料是否引用了已设为仅内部的文档（按来源路径、正文片段或无法核验的历史检索轨迹）。"""
+    """判断草稿/标注材料是否引用了已设为仅内部的文档或数据表/隐藏字段。"""
+    from . import wiki_tables
+
+    if wiki_tables.trace_references_private_table(ws, tool_trace, trajectory):
+        return True
     docs = private_wiki_docs(ws) if private_docs is None else private_docs
     if not docs:
         return False

@@ -1,4 +1,4 @@
-"""Positive induction from verified human conversation evidence."""
+"""离线学习（offline_learning）：从已核实的历史真人对话中批量归纳 Playbook 规则、Wiki 事实与 SOP。"""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ PLAYBOOK_CLUSTER_SYSTEM_PROMPT = """为审阅人按大场景整理线索，每�
 PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """只根据本条脱敏线索归纳一条直接生效的 Playbook 分支。单条证据即可学习。禁止覆盖 source=human_correction 的人工纠正。
 moves 中只有一条目标回复。context 是此前的对话，dialogue 是当时的{customer_label}消息和{staff_label}回复。只有目标回复可作为做法的证据。
 scene 和 condition 是分组提示，需根据原话核对。situation 为可复用的大场景。condition 写明选择此回答的具体前提，包括{customer_label}意图、已知状态、前一句问的是什么。区分主动告知、求助、否定短答和主动回访。相同场景下条件不同应单独提案。不得从{staff_label}的提问反推{customer_label}状态。
-strategy 只写本条件下如何接话和何时停。不要拼接其他分支。业务事实归 Wiki，不固化政策、库存或已完成动作。仅在有依据时引用可用工具或通过 {"type":"sop","sop_id":"已有编号"} 加载可用经验包。
+strategy 只写本条件下如何接话和何时停，不写死“句中不用逗号”“只发一句”等机械标点或字数硬限制，真实语气和节奏通过 examples 示范体现。不要拼接其他分支。业务事实归 Wiki，不固化政策、库存或已完成动作。仅在有依据时引用可用工具或通过 {"type":"sop","sop_id":"已有编号"} 加载可用经验包。
 若前提不明、只有寒暄或无可复用做法，返回 {"skip":true}。同条件同做法已有规则则跳过。条件不同用 add。仅同一条件下明确修正旧规则时用 update 并提供 rule_id。
 输出下述规则对象，顶层另加 operation、scene（大场景）、rule_id（新增为 null）。\n""" + FORMAT
 

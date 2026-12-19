@@ -236,15 +236,24 @@ type JobHit = {
   distance_km?: number | null;
 };
 
-function pickJobs(r: unknown): { jobs: JobHit[]; note?: string } {
-  if (Array.isArray(r)) return { jobs: r as JobHit[] };
-  if (r && typeof r === "object") {
-    const o = r as Record<string, unknown>;
-    const list = (o.jobs ?? o.results ?? o.items ?? []) as JobHit[];
-    const note = [o.note, ...(Array.isArray(o.notes) ? o.notes : [])].filter(Boolean).join("；");
-    return { jobs: Array.isArray(list) ? list : [], note: note || undefined };
-  }
-  return { jobs: [] };
+function pickOpenJobs(allJobs: Job[], city: string): { jobs: JobHit[]; note?: string } {
+  const open = allJobs.filter(
+    (j) =>
+      j.status === "open"
+      && (j.remaining == null || j.remaining > 0)
+      && (!city || !j.city || j.city.includes(city) || city.includes(j.city)),
+  );
+  const picked: JobHit[] = open.slice(0, 3).map((j) => ({
+    id: j.id,
+    title: j.title,
+    company: j.company,
+    district: j.district,
+    address: j.address,
+    salary: j.salary,
+    remaining: j.remaining ?? null,
+    quota: j.remaining == null ? "名额待确认" : null,
+  }));
+  return { jobs: picked };
 }
 
 function summary(j: JobHit) {
@@ -259,7 +268,6 @@ function summary(j: JobHit) {
 export function RecommendedJobs({ contact, readOnly, onCount }: { contact: Contact; readOnly?: boolean; onCount?: (count: number) => void }) {
   const conn = useDeviceConn();
   const client = useClient();
-  const address = String(contact.meta.address ?? "").trim();
   const city = String(contact.meta.city ?? "").trim();
   const [state, setState] = useState<{ loading: boolean; jobs: JobHit[]; note?: string; err?: string }>({
     loading: true,
@@ -273,24 +281,18 @@ export function RecommendedJobs({ contact, readOnly, onCount }: { contact: Conta
     const generation = conn?.generation;
     const current = () => alive && (!conn || conn.generation === generation);
     setState((s) => ({ ...s, loading: true, err: undefined }));
-    const args: Record<string, unknown> = { limit: 3 };
-    if (address) args.near = address;
-    if (city) args.city = city;
-    client.callTool("check_job_available", args, contact.id)
-      .then((r) => {
+    client.jobs()
+      .then((list) => {
         if (!current()) return;
-        if (!r.ok) setState({ loading: false, jobs: [], err: r.error || "查询失败" });
-        else {
-          const picked = pickJobs(r.result);
-          setState({ loading: false, ...picked });
-          onCount?.(Math.min(picked.jobs.length, 3));
-        }
+        const picked = pickOpenJobs(Array.isArray(list) ? list : [], city);
+        setState({ loading: false, ...picked });
+        onCount?.(Math.min(picked.jobs.length, 3));
       })
       .catch((e) => current() && setState({ loading: false, jobs: [], err: errText(e) }));
     return () => {
       alive = false;
     };
-  }, [address, city, contact.id, client, conn, conn?.generation]); // eslint-disable-line react-hooks/exhaustive-deps -- onCount 只回报结果，不触发重查
+  }, [city, contact.id, client, conn, conn?.generation]); // eslint-disable-line react-hooks/exhaustive-deps -- onCount 只回报结果，不触发重查
 
   const send = async (j: JobHit, key: string) => {
     setSending(key);

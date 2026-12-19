@@ -428,6 +428,16 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);
   right: 12px;
 }
+.corner-activity {
+  position: fixed;
+  z-index: 44;
+  top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);
+  right: 12px;
+  pointer-events: none;
+}
+.corner-activity > * {
+  pointer-events: auto;
+}
 @keyframes corner-pop-in { from { opacity: 0; transform: translateY(-6px) scale(.98); } }
 @keyframes corner-pop-out { to { opacity: 0; transform: translateY(-6px) scale(.98); } }
 .corner-pop-in { animation: corner-pop-in .18s cubic-bezier(.2, .8, .2, 1); }
@@ -521,6 +531,90 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .task-check { @apply relative mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-[1.5px] border-faint/60 bg-panel text-transparent transition-colors duration-100 hover:border-primary disabled:cursor-default; }
   .task-check::after { content: ""; position: absolute; inset: -12px; }
   .task-check-on { @apply mt-0 border-transparent bg-muted text-panel hover:border-transparent; }
+
+  /* ---------- 表格布局插件：看板 / 画廊 / 日历 / 详情抽屉 ---------- */
+  .tp-toolbar { @apply flex min-h-9 flex-wrap items-center gap-2 pb-3; }
+  .tp-count { @apply text-2xs tabular-nums text-faint; }
+  .tp-reveal { @apply opacity-0 transition-opacity duration-100 focus-visible:opacity-100; }
+  .tp-hover:hover .tp-reveal, .tp-hover:focus-within .tp-reveal { @apply opacity-100; }
+  @media (pointer: coarse) { .tp-reveal { opacity: 1; } }
+  .tp-add { @apply flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-[13px] text-faint transition-colors duration-100 hover:bg-hover hover:text-muted; }
+  .tp-link { @apply inline-flex min-w-0 max-w-full items-center gap-1 text-fg underline decoration-line decoration-1 underline-offset-[3px] transition-colors hover:decoration-faint; }
+  .tp-progress { @apply relative h-1 w-14 shrink-0 overflow-hidden rounded-full bg-select; }
+  .tp-progress > span { @apply absolute inset-y-0 left-0 rounded-full bg-primary; }
+
+  /* 看板 */
+  .tp-board { @apply flex min-h-0 items-start gap-2.5 overflow-x-auto pb-4; }
+  .tp-lane { @apply flex w-[268px] shrink-0 flex-col gap-1.5 rounded-xl p-1 transition-colors duration-100; }
+  .tp-lane[data-over="true"] { @apply bg-primary-soft/45; box-shadow: inset 0 0 0 1px rgb(var(--primary) / .22); }
+  .tp-card {
+    @apply relative flex min-w-0 cursor-pointer select-none flex-col gap-1.5 rounded-lg border border-line bg-panel px-2.5 py-2 text-left outline-none
+      transition-[border-color,background-color,opacity] duration-100 hover:bg-sunken focus-visible:ring-2 focus-visible:ring-primary/40;
+    box-shadow: 0 1px 2px rgb(0 0 0 / .04);
+  }
+  .dark .tp-card { @apply bg-hover/60 hover:bg-select; box-shadow: none; }
+  [data-density="compact"] .tp-card { @apply py-1.5; }
+  [data-density="tall"] .tp-card { @apply gap-2 py-2.5; }
+  .tp-card[data-dragging="true"], .tp-chip[data-dragging="true"] { @apply opacity-40; }
+
+  /* 画廊 */
+  .tp-gallery { @apply grid gap-3 pb-4; grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr)); }
+  .tp-gcard {
+    @apply flex min-w-0 cursor-pointer flex-col overflow-hidden rounded-xl border border-line bg-panel text-left outline-none
+      transition-[border-color,box-shadow] duration-100 hover:border-faint/40 focus-visible:ring-2 focus-visible:ring-primary/40;
+  }
+  .tp-gcard:hover { box-shadow: 0 1px 2px rgb(0 0 0 / .04), 0 6px 16px -8px rgb(0 0 0 / .1); }
+  .dark .tp-gcard:hover { box-shadow: none; }
+  .tp-gcard-add {
+    @apply flex min-h-[120px] items-center justify-center gap-1.5 rounded-xl border border-dashed border-line text-[13px] text-faint
+      transition-colors duration-100 hover:border-faint/50 hover:bg-sunken hover:text-muted;
+  }
+
+  /* 日历 */
+  .tp-cal { @apply grid min-w-[640px] grid-cols-7 gap-px overflow-hidden rounded-lg border border-line bg-line; }
+  .tp-cal-dow { @apply bg-panel px-2 py-1.5 text-2xs text-faint; }
+  .tp-cal-cell { @apply flex min-h-[116px] min-w-0 flex-col gap-1 bg-panel p-1 transition-colors duration-100; }
+  [data-density="compact"] .tp-cal-cell { @apply min-h-[88px]; }
+  [data-density="tall"] .tp-cal-cell { @apply min-h-[148px]; }
+  .tp-cal-cell[data-out="true"] { @apply bg-sunken; }
+  .tp-cal-cell[data-out="true"] .tp-cal-day { @apply text-faint/70; }
+  .tp-cal-cell[data-over="true"] { @apply bg-primary-soft/50; }
+  .tp-cal-day { @apply ml-auto inline-flex h-6 min-w-[24px] items-center justify-center rounded-full px-1.5 text-2xs tabular-nums text-muted; }
+  .tp-cal-day[data-today="true"] { @apply bg-primary font-medium text-primary-fg; }
+  .tp-chip {
+    @apply flex h-6 w-full min-w-0 items-center rounded-md border border-line bg-panel px-1.5 text-left text-[12px] text-fg outline-none
+      transition-colors duration-100 hover:bg-hover focus-visible:ring-2 focus-visible:ring-primary/40;
+    box-shadow: 0 1px 1px rgb(0 0 0 / .03);
+  }
+  .dark .tp-chip { @apply bg-hover hover:bg-select; box-shadow: none; }
+
+  /* 详情抽屉 */
+  @keyframes tp-fade { from { opacity: 0; } }
+  @keyframes tp-peek-in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+  .tp-peek-backdrop { @apply fixed inset-0 z-50; background: rgb(0 0 0 / .12); animation: tp-fade .18s ease-out; }
+  .dark .tp-peek-backdrop { background: rgb(0 0 0 / .42); }
+  .tp-peek {
+    @apply fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-line bg-panel outline-none sm:w-[min(680px,calc(100vw-56px))];
+    box-shadow: -1px 0 0 rgb(0 0 0 / .02), -20px 0 48px -24px rgb(0 0 0 / .18);
+    animation: tp-peek-in .24s cubic-bezier(.2, .8, .2, 1);
+  }
+  .dark .tp-peek { box-shadow: -24px 0 56px -24px rgb(0 0 0 / .7); }
+  @media (prefers-reduced-motion: reduce) { .tp-peek, .tp-peek-backdrop { animation: none; } }
+  .tp-peek-title {
+    @apply block w-full resize-none overflow-hidden bg-transparent text-[28px] font-semibold leading-[36px] tracking-tight text-fg outline-none
+      placeholder:text-faint/50 focus-visible:outline-none disabled:cursor-default;
+  }
+  .tp-peek-row { @apply grid min-h-[34px] grid-cols-[112px_minmax(0,1fr)] items-start gap-x-1 sm:grid-cols-[156px_minmax(0,1fr)]; }
+  .tp-peek-label { @apply flex h-[34px] min-w-0 items-center gap-2 px-1.5 text-[13px] text-muted; }
+  .tp-peek-field { @apply flex min-h-[34px] min-w-0 items-center gap-1; }
+  .tp-peek-field .input, .tp-peek-field .select-input {
+    @apply h-[34px] border-transparent bg-transparent px-2 shadow-none hover:border-transparent hover:bg-hover focus:border-input-line focus:bg-panel;
+  }
+  .tp-peek-field .select-input[aria-expanded="true"] { @apply border-input-line bg-panel; }
+  .tp-peek-body {
+    @apply block min-h-[160px] w-full resize-none overflow-hidden bg-transparent text-[14px] leading-6 text-fg outline-none
+      placeholder:text-faint/60 focus-visible:outline-none;
+  }
 }
 
 /* ---------------------------------------------------------------- 桌面端沉浸式窗口外壳

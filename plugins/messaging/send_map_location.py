@@ -10,24 +10,37 @@ from core.tools import ToolContext, ToolError, tool
 
 from ..amap import amap_query
 from .._common import resolve_cid
-from ..riders.check_job_available import _parse_loc
+
+
+def _parse_loc(v) -> tuple[float, float] | None:
+    try:
+        lng, lat = (float(x) for x in str(v).split(","))
+        return lng, lat
+    except (ValueError, TypeError):
+        return None
 
 
 @tool(
     name="send_map_location",
     description=(
-        "向骑手推荐在招站点或骑手问站点位置时，按岗位编号发送结构化地图定位。"
-        "先通过 check_job_available 或 search_wiki 核实岗位。查地址或路线用 amap_query，询问骑手位置用 send_message。"
+        "向对方发送结构化地图定位卡片（如站点、门店或约定地点）。"
+        "先通过 search_wiki 查出地点名称、地址、坐标或岗位编号，再按需传入 job_id，或直接填写 title + address（可配 city）或经纬度 longitude/latitude。"
+        "查距离或通勤路线用 amap_query，询问对方位置用 send_message。"
         "有支持定位的渠道时发送原生位置消息，自带的控制台将地址和地图链接写入本地会话。"
         "按返回的 delivery 区分本地记录和渠道发送。"
     ),
     parameters={
         "type": "object",
         "properties": {
-            "job_id": {"type": "string", "description": "工作区里已核实的岗位编号"},
-            "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
+            "job_id": {"type": "string", "description": "可选，知识库里已核实的岗位编号（传入时自动读取该岗位的名称、地址与坐标）"},
+            "title": {"type": "string", "description": "地点名称（未传 job_id 时必填，如站点名、门店名或地标）"},
+            "address": {"type": "string", "description": "详细地址；未传经纬度时将通过高德地图解析坐标"},
+            "city": {"type": "string", "description": "可选，所在城市，用于提高地址解析准确度"},
+            "longitude": {"type": "number", "description": "可选，经度（-180 到 180），与 latitude 成对传入时跳过地址解析"},
+            "latitude": {"type": "number", "description": "可选，纬度（-90 到 90），与 longitude 成对传入时跳过地址解析"},
+            "contact_id": {"type": "string", "description": "联系人编号，省略则为当前对话对象"},
         },
-        "required": ["job_id"],
+        "required": [],
     },
     writes=True,
 )
