@@ -735,7 +735,7 @@ function broadcastPermissionGuide(forceRefresh = false): DesktopPermissionGuide 
   if (permHelperWin && !permHelperWin.isDestroyed()) {
     permHelperWin.webContents.send("pca:permission-guide", guide);
   }
-  advancePermHelperOnGrant(guide);
+  closePermHelperOnGrant(guide);
   if (changed) {
     broadcastWeChatBridgeState();
   }
@@ -753,11 +753,10 @@ function setPermHelperTarget(target: DesktopPermissionTarget | null) {
 }
 
 /**
- * macOS：浮条可见时，当前对准的权限刚从未授权变为已授权，且仍有其他必需项未授权，
- * 约 600ms 后触发下一项登记并自动把系统设置切到对应栏目，同时让浮条同步选中。
- * 只在状态转变那一刻触发一次；全部完成时不跳。
+ * macOS（ChatGPT 风格单步闭环）：浮条可见时，当前对准的权限一旦从未授权变为已授权，
+ * 立即收起浮条并将 ServiceAgent 主窗口切回前台；后续由用户在主窗口按需点击下一项再跳转。
  */
-function advancePermHelperOnGrant(guide: DesktopPermissionGuide) {
+function closePermHelperOnGrant(guide: DesktopPermissionGuide) {
   if (process.platform !== "darwin" || !permHelperTarget) return;
   if (!permHelperWin || permHelperWin.isDestroyed() || !permHelperWin.isVisible()) return;
   const current = guide.items.find((i) => i.settingsTarget === permHelperTarget);
@@ -765,25 +764,17 @@ function advancePermHelperOnGrant(guide: DesktopPermissionGuide) {
   const prev = permHelperTargetStatus;
   permHelperTargetStatus = current.status;
   if (prev === null || prev === "granted" || current.status !== "granted") return;
-  const next = guide.items.find(
-    (i) => i.required && i.status !== "granted" && i.settingsTarget && i.settingsTarget !== permHelperTarget,
-  )?.settingsTarget;
-  if (!next) return;
-  setPermHelperTarget(next);
+  const grantedTarget = permHelperTarget;
+  if (permAdvanceTimer) {
+    clearTimeout(permAdvanceTimer);
+    permAdvanceTimer = null;
+  }
   permAdvanceTimer = setTimeout(() => {
     permAdvanceTimer = null;
-    // 期间用户点了别的标签或关掉了浮条：以用户为准
-    if (permHelperTarget !== next || !permHelperWin || permHelperWin.isDestroyed()) return;
-    void requestMacPermission(next)
-      .catch(() => ({ nativePrompted: false, openedSettings: false, granted: false }))
-      .then(() => {
-        if (permHelperTarget !== next || !permHelperWin || permHelperWin.isDestroyed()) return;
-        permHelperWin.webContents.send("pca:permission-target", next);
-        permHelperWin.setAlwaysOnTop(true, "floating");
-        permHelperWin.showInactive();
-        broadcastPermissionGuide(true);
-      });
-  }, 600);
+    if (permHelperTarget !== grantedTarget || !permHelperWin || permHelperWin.isDestroyed()) return;
+    closePermissionHelperWindow();
+    showWindow();
+  }, 250);
 }
 
 async function openPermissionSettings(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }> {
@@ -899,8 +890,8 @@ async function showPermissionHelperWindow(effectiveTarget: DesktopPermissionTarg
   if (process.platform !== "darwin") return;
   setPermHelperTarget(effectiveTarget);
 
-  const width = 532;
-  const height = 110;
+  const width = 400;
+  const height = 108;
   const anchorPoint =
     win && !win.isDestroyed()
       ? { x: win.getBounds().x + Math.round(win.getBounds().width / 2), y: win.getBounds().y + 100 }

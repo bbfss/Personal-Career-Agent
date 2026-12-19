@@ -1344,18 +1344,6 @@ function DesktopPermissionsStep({
   const perm = useDesktopPermissionGuide({ poll: true });
   const [rechecking, setRechecking] = useState(false);
   const guide = perm.guide;
-  // 等待系统提示的那一项刚变为已授权：直接推进到下一项（若底部置顶浮条已开启，由主进程自动切到下一项设置栏目，避免重复跳转）
-  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
-  const advancedFrom = useRef<DesktopPermissionTarget | null>(null);
-  useEffect(() => {
-    if (!guide || !awaitingTarget || guide.helperOpen || advancedFrom.current === awaitingTarget) return;
-    const cur = guide.items.find((i) => i.settingsTarget === awaitingTarget);
-    if (!cur || cur.status !== "granted") return;
-    advancedFrom.current = awaitingTarget;
-    setAwaitingTarget(null);
-    const next = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
-    if (next?.settingsTarget) void perm.requestPermission(next.settingsTarget);
-  }, [guide, awaitingTarget, perm.requestPermission]);
 
   if (!guide) {
     return (
@@ -1370,11 +1358,8 @@ function DesktopPermissionsStep({
   const target = firstMissingTarget(guide);
   const lead = permissionLead(guide);
 
-  const requestTarget = (t: DesktopPermissionTarget) => {
-    advancedFrom.current = null;
-    setAwaitingTarget(t);
-    return perm.requestPermission(t);
-  };
+  // 单步闭环：每次点击只授权当前项，开启后浮条自动消失回到此页，再按需点下一项
+  const requestTarget = (t: DesktopPermissionTarget) => perm.requestPermission(t);
 
   const recheck = async () => {
     setRechecking(true);

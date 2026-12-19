@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowRight, ArrowUpRight, Check, Copy, RefreshCw } from "lucide-react";
 import {
   platform,
@@ -499,9 +499,6 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
   const [autoChecked, setAutoChecked] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const perm = useDesktopPermissionGuide({ poll: open });
-  // 正在等待用户处理系统提示（如自动化的「允许/不允许」）的一项：授权后向前推进一次，避免同一项反复弹提示
-  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
-  const advancedFrom = useRef<DesktopPermissionTarget | null>(null);
 
   // 就绪后再「上膛」；就绪前离开（如退出登录）会取消计时
   useEffect(() => {
@@ -548,22 +545,11 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
     if (armed && perm.guide?.needsRestart && !sessionDismissed) setOpen(true);
   }, [armed, perm.guide?.needsRestart, sessionDismissed]);
 
-  // 等待系统提示的那一项刚变为已授权：推进到下一项未授权目标（若底部浮条已开启，由主进程自动切到下一项设置栏目，避免重复跳转）
-  useEffect(() => {
-    if (!perm.guide || !awaitingTarget || perm.guide.helperOpen || advancedFrom.current === awaitingTarget) return;
-    const cur = perm.guide.items.find((i) => i.settingsTarget === awaitingTarget);
-    if (!cur || cur.status !== "granted") return;
-    advancedFrom.current = awaitingTarget;
-    setAwaitingTarget(null);
-    const next = perm.guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
-    if (next?.settingsTarget) void requestTarget(next.settingsTarget);
-  }, [perm.guide, awaitingTarget]);
-
-  const requestTarget = useCallback(async (target: DesktopPermissionTarget) => {
-    advancedFrom.current = null;
-    setAwaitingTarget(target);
-    return perm.requestPermission(target);
-  }, [perm.requestPermission]);
+  // 单步闭环：每次点击只授权当前项，开启后浮条自动消失回到主窗口，再按需点下一项
+  const requestTarget = useCallback(
+    (target: DesktopPermissionTarget) => perm.requestPermission(target),
+    [perm.requestPermission],
+  );
 
   if (!perm.available || !perm.guide) return null;
 

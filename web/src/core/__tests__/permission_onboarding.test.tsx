@@ -480,7 +480,7 @@ describe("PermissionOnboardingModal · macOS 顺序授权", () => {
     expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
   });
 
-  it("底部拖框浮条已打开时，由主进程自动切下一项设置栏目，前端不重复请求", async () => {
+  it("单步闭环：辅助功能授权完成后不自动抢跳下一项，待用户再点「授权」才跳转录屏", async () => {
     const guideListeners = new Set<(g: DesktopPermissionGuide) => void>();
     let currentGuide = withLabels(macGuide({ helperOpen: false }));
     const emitGuide = (next: DesktopPermissionGuide) => {
@@ -510,13 +510,14 @@ describe("PermissionOnboardingModal · macOS 顺序授权", () => {
     });
     await click(btn(dialog()!, "授权")!);
     expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("accessibility");
 
-    // 模拟用户在系统设置开启了辅助功能（浮条仍处于打开状态，主进程负责自动跳转录屏）
+    // 用户拖入完成辅助功能授权，主进程关闭浮条（helperOpen: false）并回到主窗口；前端不自动连跳录屏
     await act(async () => {
       emitGuide(
         withLabels({
           ...currentGuide,
-          helperOpen: true,
+          helperOpen: false,
           items: currentGuide.items.map((i) =>
             i.key === "accessibility" ? { ...i, status: "granted" as const } : i,
           ),
@@ -524,6 +525,11 @@ describe("PermissionOnboardingModal · macOS 顺序授权", () => {
       );
     });
     expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+
+    // 用户再点一次主按钮「授权」：此时自动对准下一项「录屏与系统录音」
+    await click(btn(dialog()!, "授权")!);
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(2);
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("screen_recording");
   });
 
   it("GateScreen 开机权限页从异步空状态加载出 guide 时不触发 Hooks 顺序崩溃", async () => {

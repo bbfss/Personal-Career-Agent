@@ -295,15 +295,14 @@
         <div class="top">
           <div id="hint" class="hint" role="status">
             <svg class="arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path id="arrowPath" d="M12 19V5M6 11l6-6 6 6" /></svg>
-            <span id="hintText">拖到上方列表，或直接开开关</span>
+            <span id="hintText">拖到上方列表</span>
           </div>
-          <div id="tabs" class="tabs" role="tablist" aria-label="权限"></div>
           <button id="reveal" type="button" class="icon-btn" aria-label="在访达中显示" title="在访达中显示">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
           </button>
         </div>
 
-        <div id="app" class="app" draggable="true" role="button" tabindex="0" aria-label="ServiceAgent，可直接拖到系统设置列表兜底；按回车在访达中显示">
+        <div id="app" class="app" draggable="true" role="button" tabindex="0" aria-label="拖动 ServiceAgent 到上方列表进行授权；按回车在访达中显示">
           <img id="icon" alt="" style="display: none" />
           <div id="iconFallback" class="fallback" aria-hidden="true">S</div>
           <span class="name">ServiceAgent</span>
@@ -326,7 +325,6 @@
         const hint = $("hint");
         const hintText = $("hintText");
         const arrowPath = $("arrowPath");
-        const tabs = $("tabs");
         const reveal = $("reveal");
         const app = $("app");
         const finishSub = $("finishSub");
@@ -334,9 +332,7 @@
 
         const UP = "M12 19V5M6 11l6-6 6 6";
         const CHECK = "M5 12.5l4.5 4.5L19 7.5";
-        const SHORT = { accessibility: "辅助功能", screen_recording: "录屏", automation: "自动化" };
         let guide = null;
-        let active = new URLSearchParams(window.location.search).get("target") || null;
 
         api.getAppIconDataUrl().then((url) => {
           if (!url) return;
@@ -345,56 +341,15 @@
           $("iconFallback").style.display = "none";
         }).catch(() => {});
 
-        const short = (item) => SHORT[item.key] || item.title;
         const refresh = () => void api.getGuide(true).then(render).catch(() => {});
         const leave = () => {
           void api.focusMainWindow();
           void api.closeHelper();
         };
 
-        function go(target) {
-          active = target;
-          void api.openSettings(target);
-          render(guide);
-        }
-
         function render(next) {
           if (!next) return;
           guide = next;
-          const items = (Array.isArray(next.items) ? next.items : []).filter((i) => i.settingsTarget);
-          const missing = items.find((i) => i.required && i.status !== "granted");
-          const activeItem = items.find((i) => i.settingsTarget === active);
-          if (!activeItem || (activeItem.status === "granted" && missing)) {
-            active = missing ? missing.settingsTarget : items[0] && items[0].settingsTarget;
-          }
-
-          // 权限切换：保留焦点位置，避免轮询重绘打断键盘操作
-          const focusedTarget = document.activeElement && document.activeElement.dataset
-            ? document.activeElement.dataset.target
-            : null;
-          tabs.textContent = "";
-          items.forEach((item) => {
-            const ok = item.status === "granted";
-            const on = item.settingsTarget === active;
-            const b = document.createElement("button");
-            b.type = "button";
-            b.className = "tab";
-            b.dataset.target = item.settingsTarget;
-            b.setAttribute("role", "tab");
-            b.setAttribute("aria-selected", String(on));
-            b.setAttribute("aria-label", short(item) + (ok ? "，已开启" : "，未开启"));
-            if (ok) {
-              const t = document.createElement("span");
-              t.className = "tick";
-              t.setAttribute("aria-hidden", "true");
-              t.textContent = "✓";
-              b.appendChild(t);
-            }
-            b.appendChild(document.createTextNode(short(item)));
-            b.addEventListener("click", () => go(item.settingsTarget));
-            tabs.appendChild(b);
-            if (focusedTarget === item.settingsTarget) b.focus();
-          });
 
           reveal.disabled = !next.appPath;
           document.body.classList.toggle("ready", Boolean(next.ready));
@@ -418,7 +373,7 @@
           arrowPath.setAttribute("d", UP);
           if (next.canDragApp) {
             hint.className = "hint";
-            hintText.textContent = "拖到上方列表，或直接开开关";
+            hintText.textContent = "拖到上方列表";
             app.classList.remove("disabled");
             app.setAttribute("draggable", "true");
           } else {
@@ -456,14 +411,13 @@
 
         api.onGuideUpdate(render);
         if (typeof api.onTargetChange === "function") {
-          api.onTargetChange((target) => {
-            if (target) active = target;
+          api.onTargetChange(() => {
             if (guide) render(guide);
           });
         }
         refresh();
 
-        const timer = setInterval(() => void api.getGuide(false).then(render).catch(() => {}), 1200);
+        const timer = setInterval(() => void api.getGuide(false).then(render).catch(() => {}), 600);
         window.addEventListener("focus", refresh);
         window.addEventListener("beforeunload", () => clearInterval(timer));
       })();
