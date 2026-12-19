@@ -1357,23 +1357,9 @@ function DesktopPermissionsStep({
   const isMac = guide.platform === "darwin";
   const target = firstMissingTarget(guide);
   const lead = permissionLead(guide);
-  // 等待系统提示的那一项刚变为已授权：直接推进到下一项（只前进一次，避免同一目标反复弹提示）
-  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
-  const advancing = useRef(false);
-  useEffect(() => {
-    if (!awaitingTarget || advancing.current) return;
-    const cur = guide.items.find((i) => i.settingsTarget === awaitingTarget);
-    if (!cur || cur.status !== "granted") return;
-    advancing.current = true;
-    setAwaitingTarget(null);
-    const next = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
-    if (next?.settingsTarget) void perm.requestPermission(next.settingsTarget);
-  }, [guide, awaitingTarget, perm.requestPermission]);
 
-  const requestTarget = (t: DesktopPermissionTarget) => {
-    setAwaitingTarget(t);
-    return perm.requestPermission(t);
-  };
+  // 单步闭环：每次点击只授权当前项，开启后浮条自动消失回到此页，再按需点下一项
+  const requestTarget = (t: DesktopPermissionTarget) => perm.requestPermission(t);
 
   const recheck = async () => {
     setRechecking(true);
@@ -1426,22 +1412,29 @@ function DesktopPermissionsStep({
 
   return (
     <Standalone title={permissionTitle(guide)} aside={email ?? undefined} footer={footer}>
-      {needsRoleSetup && <DesktopStepStrip step={2} />}
-      {lead && <p className="-mt-1 text-2xs text-muted">{lead}</p>}
-      <DesktopPermissionPanel
-        guide={guide}
-        busyAction={perm.busyAction}
-        onRefresh={perm.refresh}
-        onOpenHelper={perm.openHelper}
-        onRequest={requestTarget}
-        onOpenSettings={perm.openSettings}
-        onRelaunch={handleRelaunch}
-      />
-      {primary && (
-        <button type="button" className="btn-primary h-10" disabled={primary.busy} onClick={primary.onClick}>
-          {primary.busy ? <Spinner /> : primary.label}
-        </button>
-      )}
+      <div className="flex flex-col gap-3">
+        {needsRoleSetup && <DesktopStepStrip step={2} />}
+        {lead && <p className="-mt-1 text-2xs text-muted">{lead}</p>}
+        <DesktopPermissionPanel
+          guide={guide}
+          busyAction={perm.busyAction}
+          onRefresh={perm.refresh}
+          onOpenHelper={perm.openHelper}
+          onRequest={requestTarget}
+          onOpenSettings={perm.openSettings}
+          onRelaunch={handleRelaunch}
+        />
+        {primary && (
+          <button
+            type="button"
+            className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium"
+            disabled={primary.busy}
+            onClick={primary.onClick}
+          >
+            {primary.busy ? <Spinner /> : primary.label}
+          </button>
+        )}
+      </div>
     </Standalone>
   );
 }

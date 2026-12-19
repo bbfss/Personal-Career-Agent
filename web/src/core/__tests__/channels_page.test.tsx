@@ -1170,9 +1170,10 @@ describe("wechat home_bridge", () => {
       const acc = bridgeAccount({ status: "connected" });
       accounts = [...accounts, acc];
       await render(acc.id);
-      // 极简权限清单：短标题 + 短用途，未授权整行直达系统设置并弹出置顶拖拽浮框
+      // 极简权限清单：只保留权限名与操作，未授权整行直达系统设置并弹出置顶拖拽浮框
       expect(main.textContent).toContain("开启系统权限");
-      expect(main.textContent).toContain("控制微信收发");
+      expect(main.textContent).toContain("辅助功能");
+      expect(main.textContent).not.toContain("控制微信收发");
       const helperBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
         b.textContent?.includes("辅助功能") && b.textContent?.includes("授权"),
       )!;

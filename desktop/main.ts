@@ -3,7 +3,6 @@
 import {
   app,
   BrowserWindow,
-  desktopCapturer,
   dialog,
   ipcMain,
   Menu,
@@ -388,18 +387,9 @@ const MAC_PERMISSION_ITEMS = [
   needsRestart: boolean;
 }>;
 
-/**
- * 本次运行内已经请求过系统提示的项，避免同一次会话里反复点「授权」把同样的提示 / 设置页再弹一遍。
- * 注意：辅助功能的原生提示与自动化的 AppleEvent 弹窗在系统侧本身也有记忆（拒绝后不再弹），
- * 这不等于「重启后也一定不弹」——辅助功能在应用升级、签名或注册信息变化后系统会重新提示，
- * 所以真正的门控是「当前状态是否已授权」+「本次是否已请求」，重启后需要时允许再请求一次。
- */
-const macNativePrompted = new Set<string>();
-
 function checkAccessibilityPermission(prompt = false): boolean {
   if (process.platform !== "darwin") return true;
   try {
-    // prompt = true：由系统弹出「ServiceAgent 想控制这台电脑」提示并登记到系统设置（不会顺带打开系统设置）
     return systemPreferences.isTrustedAccessibilityClient(prompt);
   } catch {
     return true;
@@ -413,17 +403,6 @@ function checkScreenCapturePermission(): boolean {
   } catch {
     return false;
   }
-}
-
-/** 录屏没有用户可点的授权弹窗：真正发起一次屏幕采集请求，系统会把本应用登记到录屏列表。 */
-async function requestScreenCaptureRegistration(): Promise<boolean> {
-  try {
-    // 只用来触发系统登记，结果直接丢弃，不落盘、不外传
-    await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false });
-  } catch {
-    /* 未登记或不可用时忽略，以系统状态为准 */
-  }
-  return checkScreenCapturePermission();
 }
 
 /** 自动化（Apple Events）：对应用真正会控制的微信与 System Events 各发一条只读查询，触发系统「允许/不允许」 */
@@ -735,7 +714,7 @@ function broadcastPermissionGuide(forceRefresh = false): DesktopPermissionGuide 
   if (permHelperWin && !permHelperWin.isDestroyed()) {
     permHelperWin.webContents.send("pca:permission-guide", guide);
   }
-  advancePermHelperOnGrant(guide);
+  closePermHelperOnGrant(guide);
   if (changed) {
     broadcastWeChatBridgeState();
   }
@@ -753,10 +732,10 @@ function setPermHelperTarget(target: DesktopPermissionTarget | null) {
 }
 
 /**
- * macOS：浮条可见时，当前对准的权限刚从未授权变为已授权，且仍有其他必需项未授权，
- * 约 600ms 后把系统设置切到下一项并让浮条同步选中。只在状态转变那一刻触发一次；全部完成时不跳。
+ * macOS（ChatGPT 风格单步闭环）：浮条可见时，当前对准的权限一旦从未授权变为已授权，
+ * 立即收起浮条并将 ServiceAgent 主窗口切回前台；后续由用户在主窗口按需点击下一项再跳转。
  */
-function advancePermHelperOnGrant(guide: DesktopPermissionGuide) {
+function closePermHelperOnGrant(guide: DesktopPermissionGuide) {
   if (process.platform !== "darwin" || !permHelperTarget) return;
   if (!permHelperWin || permHelperWin.isDestroyed() || !permHelperWin.isVisible()) return;
   const current = guide.items.find((i) => i.settingsTarget === permHelperTarget);
@@ -764,32 +743,23 @@ function advancePermHelperOnGrant(guide: DesktopPermissionGuide) {
   const prev = permHelperTargetStatus;
   permHelperTargetStatus = current.status;
   if (prev === null || prev === "granted" || current.status !== "granted") return;
-  const next = guide.items.find(
-    (i) => i.required && i.status !== "granted" && i.settingsTarget && i.settingsTarget !== permHelperTarget,
-  )?.settingsTarget;
-  if (!next) return;
-  setPermHelperTarget(next);
+  const grantedTarget = permHelperTarget;
+  if (permAdvanceTimer) {
+    clearTimeout(permAdvanceTimer);
+    permAdvanceTimer = null;
+  }
   permAdvanceTimer = setTimeout(() => {
     permAdvanceTimer = null;
-    // 期间用户点了别的标签或关掉了浮条：以用户为准
-    if (permHelperTarget !== next || !permHelperWin || permHelperWin.isDestroyed()) return;
-    void openPermissionSettings(next)
-      .catch(() => {})
-      .then(() => {
-        if (permHelperTarget !== next || !permHelperWin || permHelperWin.isDestroyed()) return;
-        permHelperWin.webContents.send("pca:permission-target", next);
-        permHelperWin.setAlwaysOnTop(true, "floating");
-        permHelperWin.showInactive();
-      });
-  }, 600);
+    if (permHelperTarget !== grantedTarget || !permHelperWin || permHelperWin.isDestroyed()) return;
+    closePermissionHelperWindow();
+    showWindow();
+  }, 250);
 }
 
 async function openPermissionSettings(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }> {
   if (process.platform === "darwin") {
-    const url =
-      target === "screen_recording"
-        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        : "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    const spec = MAC_PERMISSION_ITEMS.find((i) => i.settingsTarget === target);
+    const url = spec?.settingsUrl ?? "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
     await shell.openExternal(url);
     return { opened: true };
   }
@@ -845,11 +815,9 @@ interface PermissionRequestResult {
 
 /**
  * 「授权」按钮入口：
- * - 自动化：每个在运行的目标发一条无副作用查询 → 未拒绝时由系统弹「允许/不允许」，用户点允许即授权、可直接进入下一项；
- *   曾拒绝过（-1743，系统不再弹）→ 不再发查询，直接打开自动化设置页；
- * - 辅助功能：本次运行尚未请求 → 系统原生提示（AXIsProcessTrustedWithOptions）；曾拒绝则直接打开设置；
- * - 录屏：无弹窗可点，以 desktopCapturer 发起一次采集请求完成系统登记，再打开设置；
- * - 设置页只在需要时打开一次，避免同一次点击叠出两层提示。
+ * - 自动化：发一条无副作用 AppleEvent 查询 → 系统弹带「允许/不允许」的原生弹窗，点允许即生效；曾拒绝则跳自动化设置页；
+ * - 辅助功能 / 录屏与系统录音：macOS 的系统弹窗无「允许」按钮（只有打开设置/拒绝），直接跳转到对应系统设置栏目，
+ *   并同步弹出可拖拽浮条，拖入列表即完成登记与授权，避免叠出多余系统弹窗干扰。
  */
 async function requestMacPermission(target: DesktopPermissionTarget): Promise<PermissionRequestResult> {
   const spec = MAC_PERMISSION_ITEMS.find((i) => i.settingsTarget === target);
@@ -866,65 +834,40 @@ async function requestMacPermission(target: DesktopPermissionTarget): Promise<Pe
     nativePrompted = probes.some((p) => p.answered || p.denied);
     // 用户点了允许：这一轮就已经是已授权，不必再开设置
     if (probes.some((p) => p.answered) && !probes.some((p) => p.denied)) needSettings = false;
-    macNativePrompted.add(spec.key);
-  } else if (spec.key === "accessibility") {
-    if (!macNativePrompted.has(spec.key)) {
-      checkAccessibilityPermission(true);
-      macNativePrompted.add(spec.key);
-      nativePrompted = true;
-    }
-    // 系统原生提示只处理一次：这次点击不再叠开设置页
-    needSettings = false;
-  // 录屏没有用户可点的授权弹窗：真发一次屏幕采集请求，让系统把本应用登记到录屏列表
-  } else if (spec.key === "screen_recording") {
-    await requestScreenCaptureRegistration();
-    nativePrompted = true;
   }
 
   let openedSettings = false;
   if (needSettings) {
-    const res = await shell.openExternal(spec.settingsUrl).catch(() => null);
-    openedSettings = Boolean(res);
+    try {
+      await shell.openExternal(spec.settingsUrl);
+      openedSettings = true;
+    } catch {
+      openedSettings = false;
+    }
   }
   return { nativePrompted, openedSettings, granted: spec.granted() };
 }
 
-async function openPermissionHelperWindow(
-  requestedTarget?: DesktopPermissionTarget,
-): Promise<DesktopPermissionGuide> {
-  const guide = inspectPermissionGuide(true);
-  const firstMissing = guide.items.find((i) => i.required && i.status !== "granted");
-  const effectiveTarget: DesktopPermissionTarget =
-    requestedTarget ??
-    firstMissing?.settingsTarget ??
-    (process.platform === "darwin"
-      ? "accessibility"
-      : process.platform === "win32"
-        ? "windows_accessibility"
-        : "linux_accessibility");
-
-  if (process.platform !== "darwin") {
-    await openPermissionSettings(effectiveTarget).catch(() => {});
-    return broadcastPermissionGuide(true);
-  }
-
-  // macOS：先让系统登记本应用（辅助功能原生提示 / 录屏采集请求 / 自动化查询）并打开设置面板，
-  // 同时在底部居中弹出置顶浮条；应用登记后会直接出现在列表里，用户多数只需打开开关，拖动只是兜底。
-  // req.nativePrompted = 系统提示可能正在显示，此时浮条等用户处理弹窗后再出现，避免两层提示叠加。
-  const req = await requestMacPermission(effectiveTarget).catch(
-    () => ({ nativePrompted: false, openedSettings: false, granted: false }),
-  );
+/** 在视线顺手的屏幕中下部展示 macOS 置顶拖框浮条（不抢系统设置焦点、不贴死高屏最底边） */
+async function showPermissionHelperWindow(effectiveTarget: DesktopPermissionTarget): Promise<void> {
+  if (process.platform !== "darwin") return;
   setPermHelperTarget(effectiveTarget);
 
-  const width = 532;
-  const height = 110;
-  const anchorPoint =
-    win && !win.isDestroyed()
-      ? { x: win.getBounds().x + Math.round(win.getBounds().width / 2), y: win.getBounds().y + 100 }
-      : screen.getCursorScreenPoint();
+  const width = 400;
+  const height = 108;
+  const winBounds = win && !win.isDestroyed() ? win.getBounds() : null;
+  const anchorPoint = winBounds
+    ? { x: winBounds.x + Math.round(winBounds.width / 2), y: winBounds.y + Math.round(winBounds.height / 2) }
+    : screen.getCursorScreenPoint();
   const workArea = screen.getDisplayNearestPoint(anchorPoint).workArea;
-  const x = workArea.x + Math.max(16, Math.round((workArea.width - width) / 2));
-  const y = workArea.y + Math.max(16, workArea.height - height - 24);
+  const idealX = winBounds
+    ? winBounds.x + Math.round((winBounds.width - width) / 2)
+    : workArea.x + Math.round((workArea.width - width) / 2);
+  const idealY = winBounds
+    ? winBounds.y + Math.round(winBounds.height * 0.78)
+    : workArea.y + Math.round(workArea.height * 0.68);
+  const x = Math.min(Math.max(workArea.x + 16, idealX), workArea.x + workArea.width - width - 16);
+  const y = Math.min(Math.max(workArea.y + 48, idealY), workArea.y + workArea.height - height - 88);
 
   if (!permHelperWin || permHelperWin.isDestroyed()) {
     const helperHtml = path.join(__dirname, "..", "permission-helper.html");
@@ -973,29 +916,40 @@ async function openPermissionHelperWindow(
     permHelperWin.webContents.send("pca:permission-target", effectiveTarget);
   }
 
-  // 稍作等待让「系统设置」完成前台弹出，再以不抢系统设置焦点的方式浮现在底部。
-  // 若刚弹过系统原生提示，节流轮询等用户处理完（焦点回到本应用 / 提示消退）再浮出，
-  // 只在内存里留一个轻量计时器，不做常驻监听。
-  let presented = false;
-  const present = () => {
-    if (presented || !permHelperWin || permHelperWin.isDestroyed()) return;
-    if (req.nativePrompted && nativePromptLikelyOpen()) {
-      setTimeout(present, 700);
-      return;
-    }
-    presented = true;
+  // 稍作等待让「系统设置」完成前台定位，再以不抢系统设置焦点的方式浮现在屏幕底部
+  setTimeout(() => {
+    if (!permHelperWin || permHelperWin.isDestroyed()) return;
     permHelperWin.setAlwaysOnTop(true, "floating");
     permHelperWin.showInactive();
     broadcastPermissionGuide(true);
-  };
-  setTimeout(present, 320);
-
-  return broadcastPermissionGuide(true);
+  }, 320);
 }
 
-/** 系统原生提示是否仍在前台：本应用不是最前台应用，且系统弹窗会抢焦点 */
-function nativePromptLikelyOpen(): boolean {
-  return Boolean(win && !win.isDestroyed() && !win.isFocused());
+async function openPermissionHelperWindow(
+  requestedTarget?: DesktopPermissionTarget,
+): Promise<DesktopPermissionGuide> {
+  const guide = inspectPermissionGuide(true);
+  const firstMissing = guide.items.find((i) => i.required && i.status !== "granted");
+  const effectiveTarget: DesktopPermissionTarget =
+    requestedTarget ??
+    firstMissing?.settingsTarget ??
+    (process.platform === "darwin"
+      ? "accessibility"
+      : process.platform === "win32"
+        ? "windows_accessibility"
+        : "linux_accessibility");
+
+  if (process.platform !== "darwin") {
+    await openPermissionSettings(effectiveTarget).catch(() => {});
+    return broadcastPermissionGuide(true);
+  }
+
+  // macOS：先让系统登记本应用并自动跳转到对应设置栏目，同时在底部居中弹出置顶拖框浮条
+  await requestMacPermission(effectiveTarget).catch(
+    () => ({ nativePrompted: false, openedSettings: false, granted: false }),
+  );
+  await showPermissionHelperWindow(effectiveTarget);
+  return broadcastPermissionGuide(true);
 }
 
 function handleStartDragApp(sender: Electron.WebContents): boolean {
@@ -2350,7 +2304,7 @@ function setupIpc() {
     if (!trusted(e)) throw new Error("Untrusted caller");
     return openPermissionHelperWindow(parsePermTarget(target));
   });
-  // 「授权」按钮：能弹系统提示的先弹提示，再按需打开设置；返回结果供前端回写 status
+  // 「授权」按钮：先触发系统登记/提示；若需要跳转系统设置，同步弹出底部置顶拖框浮条方便开关或拖拽授权
   ipcMain.handle("pca:perm-request", async (e, target: unknown) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
     const parsed = parsePermTarget(target);
@@ -2361,6 +2315,9 @@ function setupIpc() {
       : await openPermissionSettings(parsed)
         .then((r) => ({ ...fallback, openedSettings: r.opened }))
         .catch(() => fallback);
+    if (process.platform === "darwin" && res.openedSettings) {
+      await showPermissionHelperWindow(parsed).catch(() => {});
+    }
     return { ...res, guide: broadcastPermissionGuide(true) };
   });
   ipcMain.handle("pca:perm-close-helper", (e) => {

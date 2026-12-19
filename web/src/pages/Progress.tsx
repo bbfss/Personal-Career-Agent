@@ -15,6 +15,16 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "mac-permission-auto-jump-and-drag-helper", area: "界面", title: "macOS 权限引导自动跳转定位并同步弹出底部置顶拖框浮条",
+    points: [
+      "点击「授权」直接跳转到对应的 macOS 系统设置栏目（辅助功能、录屏与系统录音、自动化），去掉辅助功能/录屏冗余系统弹窗，并在主窗口视线中下部弹出极简「拖到上方列表」置顶浮条",
+      "当前项拖入授权生效后浮条自动消失并切回主窗口，再按需点击下一项授权跳转，全程单步闭环不乱跳",
+      "精简授权页多余解释备注文案，并将卡片宽度、圆角、行高与主按钮尺寸与登录页保持完全一致",
+      "修复桌面端开机权限引导页（Gate.tsx）在权限状态异步加载完成时触发 React Hooks 顺序异常导致「加载失败」的问题",
+    ],
+    commits: [],
+  },
+  {
     id: "wiki-multiview-tables-and-ux", area: "界面", title: "知识库多维表格插件、多视图引擎、文档内嵌与人性化表格交互",
     points: [
       "新增独立内置插件「多维表格」，并在知识库顶部收口为统一「+ 新建」菜单（新建文档 / 新建多维表格），支持按公司业务自由建表、设置字段级 AI 读写权限及一键启停插件联动",
