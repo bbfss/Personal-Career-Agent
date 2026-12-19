@@ -496,14 +496,15 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
                 monkeypatch.setattr(c, "api", api)
                 await c.sync()
             assert owner.fleet.metadata()["require_approval"] is False
-            result = await clients[0].post("/api/fleet/policy", json={"require_approval": True})
-            assert result.status_code == 200 and result.json()["require_approval"] is True
-            assert entries[-1]["op"] == "set-policy" and not {"subject", "scopes", "targets"} & entries[-1].keys()
-            assert (await clients[1].post("/api/fleet/policy", json={"require_approval": False})).status_code == 403
+            # Legacy policy endpoint is removed; even if historical fleet log had require_approval=True,
+            # auto_eligible=True requests auto-join while auto_eligible=False requests require manual 6-digit PIN.
+            assert (await clients[0].post("/api/fleet/policy", json={"require_approval": True})).status_code in (404, 405)
+            entries.append(owner.entry("set-policy", require_approval=True))
+            await owner.sync()
             for rid, valid in [("denied", False), ("accepted", True)]:
                 seq, digest = owner.fleet.head()
                 rows[rid] = dict(candidate.subject, id=rid, name="new", head_seq=seq, head_hash=digest,
-                                 expires_at=int(time.time()) + 300, supports_pin6=True, auto_eligible=True)
+                                 expires_at=int(time.time()) + 300, supports_pin6=True, auto_eligible=False)
                 path = f"/api/fleet/requests/{rid}"
                 await owner.pending_requests()
                 assert rid in rows
@@ -523,19 +524,19 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
             # Explicit deny sends signed approver_sig
             seq, digest = owner.fleet.head()
             rows["manual-deny"] = dict(candidate.subject, id="manual-deny", name="new", head_seq=seq, head_hash=digest,
-                                       expires_at=int(time.time()) + 300)
+                                       expires_at=int(time.time()) + 300, auto_eligible=False)
             assert (await clients[0].post("/api/fleet/requests/manual-deny/deny")).status_code == 200
             assert "manual-deny" not in rows
             entries.append(owner.entry("remove", candidate.subject, []))
-            result = await clients[0].post("/api/fleet/policy", json={"require_approval": False})
-            assert result.json()["require_approval"] is False
+            await owner.sync()
             seq, digest = owner.fleet.head()
-            # Non-auto_eligible request (e.g. delegated device session) MUST NOT be auto-approved
+            # Non-auto_eligible request (e.g. remote push login / delegated device session) MUST NOT be auto-approved
             rows["non-auto"] = dict(candidate.subject, id="non-auto", name="new", head_seq=seq, head_hash=digest,
                                     auto_eligible=False)
             await owner.pending_requests()
             assert "non-auto" in rows
             del rows["non-auto"]
+            # auto_eligible=True request MUST auto-approve even when legacy log had require_approval=True
             rows["automatic"] = dict(candidate.subject, id="automatic", name="new", head_seq=seq, head_hash=digest,
                                      auto_eligible=True)
             await owner.pending_requests()

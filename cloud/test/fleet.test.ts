@@ -368,9 +368,40 @@ it('records only rounded location and alerts once on an automatic policy-approve
     expect(mailer.alerts[0].text).toContain(value)
 })
 
+it('auto-approves auto_eligible logins even when legacy fleet_entries had require_approval=true', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const key = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const signed = async (body: object) => ({
+    ...body,
+    sig: base64(
+      new Uint8Array(await crypto.subtle.sign('Ed25519', key, utf8('pca-fleet-v1:' + jcsDumps(body)))),
+    ),
+  })
+  const legacyPolicy = await signed({
+    v: 1,
+    account_id: account,
+    op: 'set-policy',
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    signer: v.genesis_entry.signer,
+    policy: { require_approval: true },
+    ts: f.now,
+  })
+  const head = await (await f.call('fleet/log', legacyPolicy)).json<{ head_hash: string }>()
+  const { id } = await (
+    await f.call('fleet/requests', { ...f.request, head_seq: 1, head_hash: head.head_hash })
+  ).json<{ id: string }>()
+  const { sig: _sig, ...entry } = v.add_entry
+  const add = await signed({ ...entry, seq: 2, prev_hash: head.head_hash })
+  expect((await f.call('fleet/requests/' + id + '/resolve', { status: 'approved', fleet_entry: add })).status).toBe(200)
+})
+
 it('checks candidate signatures and atomically denies the third rejected proof', async () => {
   const f = await fixture()
   await f.call('fleet/log', v.genesis_entry)
+  // Mark session stale so auto_eligible=0: manual challenge is strictly required before resolving
+  await f.db.run("UPDATE sessions SET reauth_at=0 WHERE id='sid'")
   const { id } = await (await f.call('fleet/requests', { ...f.request, supports_pin6: true })).json<{ id: string }>()
   const path = 'fleet/requests/' + id
   expect((await f.call(path + '/resolve', { status: 'approved', fleet_entry: v.add_entry })).status).toBe(409)

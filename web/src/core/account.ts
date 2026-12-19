@@ -46,7 +46,6 @@ export interface AccountState {
   session: SessionStatus;
   revoked: boolean;
   desktopDownloadUrl: string | null;
-  requireApproval: boolean;
   pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
   account: CloudAccount | null;
   identities: CloudIdentity[];
@@ -63,7 +62,6 @@ const empty: AccountState = {
   session: "unknown",
   revoked: false,
   desktopDownloadUrl: null,
-  requireApproval: true,
   pinRejected: null,
   account: null,
   identities: [],
@@ -666,7 +664,6 @@ async function refreshOnce(epoch: number) {
       const status = await api<{
         logged_in: boolean;
         revoked?: boolean;
-        require_approval?: boolean;
         account: CloudAccount;
         identities: CloudIdentity[];
         fleet_head: FleetHead;
@@ -695,7 +692,6 @@ async function refreshOnce(epoch: number) {
       patch({
         account: status.account,
         revoked: false,
-        requireApproval: status.require_approval ?? true,
         identities: status.identities,
         devices: devices.devices,
         endpoints,
@@ -738,7 +734,6 @@ async function refreshOnce(epoch: number) {
       : (endpointsRes?.endpoints ?? []);
     patch({
       ...me,
-      requireApproval: trusted.policy.require_approval,
       devices: nextDevices,
       endpoints,
       requests: requests.requests,
@@ -917,32 +912,6 @@ async function resolveGrant(r: EnrollRequest, scopes: CloudScope[], requestedTar
     fleet_entry: entry,
   });
 }
-export async function setRequireApproval(enabled: boolean) {
-  if (desktop()) {
-    await api("POST", "/api/fleet/policy", { require_approval: enabled });
-  } else {
-    const account = currentAccount(),
-      a = await loadIdentity(account),
-      head = state.fleetHead;
-    const grant = trusted?.members.get(a.pub);
-    if (!grant?.scopes.includes("operate") || grant.targets !== "*") throw Error("Unauthorized grant");
-    const entry = await signEntry(
-      {
-        v: 1,
-        account_id: account,
-        seq: head.seq + 1,
-        prev_hash: head.hash,
-        op: "set-policy",
-        policy: { require_approval: enabled },
-        signer: a.pub,
-        ts: Math.floor(Date.now() / 1000),
-      },
-      a.privateKey,
-    );
-    await api("POST", "/api/cp/fleet/log", entry);
-  }
-  return refreshDirectory();
-}
 export async function resumeEnrollPinChallenge(
   id: string,
 ): Promise<{ pin: string; scopes: CloudScope[]; expires_at: number } | null> {
@@ -1037,7 +1006,7 @@ export async function submitEnrollPin(id: string, pin: string) {
 }
 async function processEnrollments(rows: EnrollRequest[]) {
   for (const id of pinChallenges.keys()) if (!rows.some((r) => r.id === id)) pinChallenges.delete(id);
-  if (!rows.length || (state.requireApproval && !pinChallenges.size)) return;
+  if (!rows.length) return;
   const a = await loadIdentity(currentAccount()),
     grant = trusted?.members.get(a.pub);
   if (!grant?.scopes.includes("operate") || grant.targets !== "*") return;
@@ -1078,7 +1047,6 @@ async function processEnrollments(rows: EnrollRequest[]) {
           });
         }
       } else if (
-        !state.requireApproval &&
         r.auto_eligible === true &&
         grant.scopes.includes("read") &&
         !r.approver_public_key &&

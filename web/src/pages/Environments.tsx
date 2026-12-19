@@ -3,13 +3,13 @@
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server, ShieldCheck,
+  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server,
   SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, addDeviceRoute, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, hostedPairingLink, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setRequireApproval, setScope,
+  refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope,
   unlinkIdentity, useAccount, useDesktopHostState, useDevices, watchDevices,
   type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
   type SavedDevice, type SshTunnelInfo,
@@ -1675,21 +1675,8 @@ function IdentityRows({ approverCount }: { approverCount: number }) {
 
 function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const st = useEnrollState();
-  const [changing, setChanging] = useState(false);
   const signedIn = !!st.account;
-  const canManageAll = st.canApprove && st.member?.targets === "*";
   const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
-  const disableLegacyApproval = async () => {
-    setChanging(true);
-    try {
-      await setRequireApproval(false);
-      toast("已关闭旧版二次验证", "ok");
-    } catch (e) {
-      toast(accountError(e), "error");
-    } finally {
-      setChanging(false);
-    }
-  };
   const emailCount = st.identities.filter((i) => i.provider === "email").length;
   const oauthNames = st.identities
     .filter((i) => i.provider !== "email")
@@ -1703,16 +1690,6 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   if (!signedIn && !hasLanServer) return null;
   return (
     <SettingsSection title="访问与安全">
-      {signedIn && st.requireApproval && canManageAll && (
-        <SettingsRow
-          title={<span className="inline-flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-muted" aria-hidden />旧版新设备二次验证仍开启</span>}
-          control={
-            <button type="button" className="btn-outline" disabled={changing} onClick={() => void disableLegacyApproval()}>
-              {changing ? <Spinner /> : "关闭"}
-            </button>
-          }
-        />
-      )}
       {signedIn && (
         <Disclosure icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方应用"}>
           <IdentityRows approverCount={approverCount} />

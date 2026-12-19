@@ -76,15 +76,15 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
     (!!latest.challenge_nonce && latest.challenge_mode === "qr");
   const member = state.members.some((m) => m.public_key === request.public_key);
   const pending = state.requests.some((r) => r.id === request.id);
-  const policyTurnedOff = !state.requireApproval && latest.auto_eligible !== false;
+  const autoApprovedOnly = latest.auto_eligible === true;
   const headChanged = latest.head_hash !== state.fleetHead.hash;
   useEffect(() => {
     if (member && step === 3) {
       rememberLabel(request.public_key, request.name);
       toast(`已批准 ${request.name}`, "ok");
     }
-    if (member || !pending || policyTurnedOff || headChanged) onClose();
-  }, [member, pending, policyTurnedOff, headChanged, step, request, onClose]);
+    if (member || !pending || autoApprovedOnly || headChanged) onClose();
+  }, [member, pending, autoApprovedOnly, headChanged, step, request, onClose]);
   useEffect(() => {
     if (!latest.challenge_nonce || latest.approver_public_key !== self || latest.challenge_mode !== "pin6")
       return;

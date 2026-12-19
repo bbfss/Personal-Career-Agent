@@ -169,7 +169,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     fail('INVALID_GENESIS')
   if ((e.policy || e.op === 'set-policy') && typeof e.policy?.require_approval !== 'boolean')
     fail('INVALID_POLICY')
-  const { members, requireApproval } = await verifyEntryCryptographically(c, id, e)
+  const { members } = await verifyEntryCryptographically(c, id, e)
   const body = jcsDumps(e),
     entryHash = await hash(body),
     now = c.get('now')
@@ -203,7 +203,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       e.seq - 1,
       e.prev_hash,
     )
-    const canAutoApprove = !requireApproval && members.get(e.signer)?.targets === '*'
+    const canAutoApprove = members.get(e.signer)?.targets === '*'
     insert[0] += canAutoApprove
       ? ' AND ((auto_eligible=1 AND challenge_nonce IS NULL AND approver_public_key IS NULL AND join_mac IS NULL) OR (challenge_nonce IS NOT NULL AND approver_public_key=?)))'
       : ' AND challenge_nonce IS NOT NULL AND approver_public_key=?)'
@@ -284,7 +284,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     }
   }
   const result = { head_seq: e.seq, head_hash: entryHash }
-  if (requestId && !requireApproval) {
+  if (requestId) {
     const delivery = sendAutoAlert(c, id, requestId, now).catch((err) => {
       console.error('Auto-enroll alert email failed', err)
     })

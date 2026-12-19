@@ -868,7 +868,7 @@ class Connector:
         self.requests = (await self.api("GET", REQUESTS))["requests"]
 
         def can_auto_join():
-            return self.fleet.metadata().get("require_approval", True) is False and any(
+            return any(
                 m["public_key"] == self.access.public_key and {"read", "operate"} <= set(m["scopes"]) and m["targets"] == "*"
                 for m in self.fleet.members()
             )
@@ -1603,7 +1603,7 @@ def status(c):
         pending_requests=c.requests,
         fleet_head=dict(zip(("seq", "hash"), c.fleet.head())),
         members=c.fleet.members(),
-        require_approval=c.fleet.metadata().get("require_approval", True),
+        require_approval=False,
     )
 
 
@@ -1958,15 +1958,6 @@ async def delete_ssh_tunnel(request: Request, tunnel_id: str):
     c = local_connector(request)
     if not await c.ssh_tunnels.stop(tunnel_id):
         raise HTTPException(404, "SSH 隧道不存在")
-
-
-@router.post("/api/fleet/policy")
-async def set_policy(request: Request, body: dict):
-    c = local_connector(request)
-    await c.sync()
-    await c.api("POST", LOG, c.entry("set-policy", require_approval=body.get("require_approval")))
-    await c.sync()
-    return status(c)
 
 
 async def pending_row(c, rid):

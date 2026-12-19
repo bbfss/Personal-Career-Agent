@@ -188,7 +188,6 @@ export function selectOwnEnrollRequest(
 export function selectIncomingEnrollRequests(
   requests: readonly EnrollRequest[],
   members: readonly { public_key: string }[],
-  requireApproval: boolean,
   self: string | null,
   headHash: string,
   now = Date.now() / 1000,
@@ -198,7 +197,7 @@ export function selectIncomingEnrollRequests(
       r.status === "pending" &&
       !r.join_mac &&
       r.head_hash === headHash &&
-      (requireApproval || r.auto_eligible === false) &&
+      r.auto_eligible === false &&
       (!r.approver_public_key || r.approver_public_key === self) &&
       !members.some((m) => m.public_key === r.public_key) &&
       r.expires_at > now,
@@ -224,7 +223,7 @@ export function useEnrollState() {
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
   const canApprove = !!member?.scopes.includes("operate");
   const incoming = canApprove && member?.targets === "*"
-    ? selectIncomingEnrollRequests(s.requests, s.members, s.requireApproval, self, s.fleetHead.hash, now)
+    ? selectIncomingEnrollRequests(s.requests, s.members, self, s.fleetHead.hash, now)
     : [];
   return { ...s, self, selfError, member, own, phase, canApprove, incoming };
 }
@@ -407,7 +406,7 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
   const [legacyConfirm, setLegacyConfirm] = useState<{ qrUri: string; code: string } | null>(null);
   const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
   const pinInputRef = useRef<HTMLInputElement>(null);
-  const needsManual = st.requireApproval || own?.auto_eligible === false;
+  const needsManual = own?.auto_eligible === false;
   const isLegacyChallenge = !!own?.challenge_nonce && own.challenge_mode !== "pin6";
   useEffect(() => {
     if (!own?.expires_at) return;
