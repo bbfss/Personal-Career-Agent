@@ -81,8 +81,16 @@ def test_general_prompt_follows_employee_config_only(root, example):
                      example["agent"]["playbook"].splitlines()[0], skill["name"]):
             assert text in prompt
         assert "AI 员工" in prompt and "这些资料没写到的行业、身份或流程不要自行假设" in prompt
-        assert {t["function"]["name"] for t in tools} >= {"send_message", "search_wiki", "handoff_human", "read_skill"}
-        assert not {"check_job_available", "schedule_interview", "send_map_location"} & {t["function"]["name"] for t in tools}
+        assert {t["function"]["name"] for t in tools} >= {
+            "send_message", "search_wiki", "handoff_human", "read_skill", "send_map_location",
+        }
+        assert not {"check_job_available", "schedule_interview"} & {t["function"]["name"] for t in tools}
+
+        send_msg_tool = next(t for t in tools if t["function"]["name"] == "send_message")
+        assert "pause" not in json.dumps(send_msg_tool, ensure_ascii=False)
+        profile_tools = [t for t in tools if t["function"]["name"] in {"get_customer_profile", "update_customer_profile"}]
+        assert len(profile_tools) == 2
+        assert "客户" not in json.dumps(profile_tools, ensure_ascii=False)
 
         everything = json.dumps(
             [prompt, tools, turn, compaction, internal, post_tool_voice_reminder("general")], ensure_ascii=False
@@ -98,6 +106,59 @@ def test_general_runtime_reminders_have_no_industry(root):
             assert not INDUSTRY.findall(text.replace("骑手", counterpart(preset)))
         default = s.ws.staff_registry(s.store).list()
         assert [a["name"] for a in default] == ["AI 助理"]
+
+
+def test_general_send_map_location_and_neutral_runtime_wording(root, monkeypatch):
+    from plugins.amap import amap_query
+
+    with server() as (c, s):
+        assert s.ws.preset == "general"
+        cid = ok(c.post("/api/contacts", json={"name": "李女士"}))["id"]
+        s.store.add_message(cid, "customer", "你们门店在哪里")
+
+        # 1) 直接传经纬度发通用定位卡片（不依赖岗位）
+        res_coords = ok(c.post("/api/tools/send_map_location", json={
+            "contact_id": cid,
+            "arguments": {
+                "title": "悦动健身西湖旗舰店",
+                "address": "杭州市西湖区教工路 18 号",
+                "longitude": 120.135,
+                "latitude": 30.274,
+            },
+        }))
+        assert res_coords["ok"] is True, res_coords
+        r = res_coords["result"]
+        assert r["delivery"] == "local" and r["title"] == "悦动健身西湖旗舰店" and "job_id" not in r
+        assert "position=120.135%2C30.274" in r["map_url"]
+
+        # 2) 只传 title + address 时走高德地理编码
+        monkeypatch.setattr(amap_query, "geocode", lambda ctx, addr, city=None: (120.16, 30.25))
+        res_addr = ok(c.post("/api/tools/send_map_location", json={
+            "contact_id": cid,
+            "arguments": {
+                "title": "星河科技总部",
+                "address": "杭州市滨江区网商路 699 号",
+                "city": "杭州",
+            },
+        }))
+        assert res_addr["ok"] is True and res_addr["result"]["title"] == "星河科技总部"
+
+        # 3) 缺少坐标/地址或越权查询时，报错均不泄露“骑手/岗位”等行业词
+        bad_loc = ok(c.post("/api/tools/send_map_location", json={
+            "contact_id": cid,
+            "arguments": {"title": "未知地点"},
+        }))
+        assert bad_loc["ok"] is False and not INDUSTRY.findall(bad_loc["error"])
+
+        ctx = ToolContext(s.ws, s.store, plugins=s.plugins, contact_id=cid, actor="agent")
+        denied = s.plugins.call(ctx, "search_chat_history", {"query": "门店", "scope": "all"})
+        assert denied["ok"] is False and "联系人" in denied["error"] and not INDUSTRY.findall(denied["error"])
+
+        # 4) 导出对话使用中性的“联系人”
+        exported = c.get(f"/api/contacts/{cid}/export")
+        assert exported.status_code == 200
+        assert "联系人：你们门店在哪里" in exported.text
+        assert "骑手：" not in exported.text and "客户：" not in exported.text
 
 
 def test_explicit_rider_preset_keeps_rider_business(root, monkeypatch):

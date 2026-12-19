@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 import yaml
 
+from .prompt.prompt_data import contact_noun
 from .reply_delivery import deliver_text
 from .secrets import read_secrets, secrets_path, set_secret
 from .store import Store
@@ -628,7 +629,7 @@ class BoundAccountChannel:
             raise ChannelDeliveryError(f"渠道账号未就绪：{self.account_id}{detail}")
         identity = self.store.channel_identity_for_contact(self.account_id, contact_id)
         if identity is None:
-            raise ChannelDeliveryError(f"骑手尚未与渠道账号 {self.account_id} 建立身份绑定")
+            raise ChannelDeliveryError(f"{contact_noun(self.workspace.preset)}尚未与渠道账号 {self.account_id} 建立身份绑定")
         return adapter, identity
 
     def send_one_text(self, contact_id: str, text: str, role: str | None = None) -> dict | None:

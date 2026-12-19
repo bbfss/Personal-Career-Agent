@@ -1130,8 +1130,8 @@ def test_outbound_self_echo_suppression_via_history_catchup(client, mock_mimicwx
     assert "wx:server-echo-9002" in state_after_catchup["recent_message_ids"]
 
 
-def test_multibubble_sep_delivery_makes_separate_requests_with_delay(client, mock_mimicwx, monkeypatch):
-    """验证 BoundAccountChannel + deliver_text 对 <sep> 多气泡逐条调用 WeChatChannelAdapter.deliver_text 并在气泡间停顿。"""
+def test_multibubble_sep_delivery_makes_separate_requests(client, mock_mimicwx):
+    """验证 BoundAccountChannel + deliver_text 对 <sep> 多气泡逐条调用 WeChatChannelAdapter.deliver_text（延迟交由微信渠道层自行控制）。"""
     assert client.post("/api/channels", json={
         "driver": "wechat-channel",
         "id": "wx-multi",
@@ -1166,12 +1166,9 @@ def test_multibubble_sep_delivery_makes_separate_requests_with_delay(client, moc
     )
     cid = client.get("/api/conversations", params={"account_id": "wx-multi"}).json()[0]["contact_id"]
 
-    sleeps: list[float] = []
-    monkeypatch.setattr("core.reply_delivery.time.sleep", lambda sec: sleeps.append(sec))
-
     ch = client.state.channels.bound_channels("agent")["wx-multi"]
     assert isinstance(ch, BoundAccountChannel)
-    sent = deliver_text(ch, cid, "晚班单价会高一点嘞<sep>夜宵补贴每单额外加 1.5 到 3 块<sep>你平时几点方便跑？", delay=0.5)
+    sent = deliver_text(ch, cid, "晚班单价会高一点嘞<sep>夜宵补贴每单额外加 1.5 到 3 块<sep>你平时几点方便跑？")
     assert len(sent) == 3
     assert [c["body"]["text"] for c in mock_mimicwx.sent_texts] == [
         "晚班单价会高一点嘞",
@@ -1179,7 +1176,6 @@ def test_multibubble_sep_delivery_makes_separate_requests_with_delay(client, moc
         "你平时几点方便跑？",
     ]
     assert [c["body"]["conversation"] for c in mock_mimicwx.sent_texts] == ["wxid_rider_multi"] * 3
-    assert len(sleeps) == 2 and all(s > 0 for s in sleeps)
 
 
 def test_reply_rhythm_env_override(monkeypatch):

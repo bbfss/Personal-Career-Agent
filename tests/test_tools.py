@@ -169,16 +169,17 @@ def test_send_message(ctx):
     assert "continuing" in TOOLS["send_message"].parameters["properties"]
     assert "兼容按换行" not in TOOLS["send_message"].description
 
-    # 3) 校验结构化 messages 非法入参：第 1 条 pause 非 none / 未知 pause / 空气泡均被拒绝
-    assert "none" in err(call_tool(ctx, "send_message", {
-        "messages": [{"text": "首条不能停顿", "pause": "brief"}],
-    }))
-    assert "pause" in err(call_tool(ctx, "send_message", {
-        "messages": [{"text": "首条", "pause": "none"}, {"text": "二条", "pause": "forever"}],
-    }))
+    # 3) 校验结构化 messages 非法入参：空气泡 / 缺 text 被拒绝，历史遗留 pause 字段兼容忽略
     assert "不能为空" in err(call_tool(ctx, "send_message", {
-        "messages": [{"text": "   ", "pause": "none"}],
+        "messages": [{"text": "   "}],
     }))
+    assert "text" in err(call_tool(ctx, "send_message", {
+        "messages": [{"pause": "brief"}],
+    }))
+    legacy_pause = ok(call_tool(ctx, "send_message", {
+        "messages": [{"text": "首条", "pause": "brief"}, {"text": "二条", "pause": "forever"}],
+    }))
+    assert legacy_pause["bubbles"] == 2
 
     # 4) 真实 WebChannel（send_one_text 路径）：验证逐条入库、保留气泡内换行与 delivered 回执
     from core.channels_adapter import WebChannel
@@ -348,6 +349,6 @@ def test_unknown_headcount_is_available(ctx):
 def test_rider_bubbles_strip_copied_colleague_marker():
     from plugins.messaging.send_message import rider_message_bubbles
 
-    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的", "pause": "none"}, {"text": "回复还在等人工确认发送", "pause": "brief"},
-                                   {"text": "给骑手的回复和人工核实请求均待确认。", "pause": "brief"}])
-    assert items == [{"text": "不需要交钱的", "pause": "none"}]
+    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的"}, {"text": "回复还在等人工确认发送"},
+                                   {"text": "给骑手的回复和人工核实请求均待确认。"}])
+    assert items == [{"text": "不需要交钱的"}]

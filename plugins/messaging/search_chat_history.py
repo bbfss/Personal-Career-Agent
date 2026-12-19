@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from core.prompt.prompt_data import contact_noun
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -36,7 +37,7 @@ def search_chat_history(ctx: ToolContext, query: str, scope: str = "current",
     if scope not in ("current", "all"):
         raise ToolError("scope 只能是 current 或 all")
     if scope == "all" and ctx.actor == "agent" and ctx.contact_id:
-        raise ToolError("只能查当前骑手的聊天记录")
+        raise ToolError(f"只能查当前{contact_noun(ctx.workspace.preset)}的聊天记录")
     cid = resolve_cid(ctx, contact_id) if scope == "current" else None
     rows = ctx.store.search_messages(query, contact_id=cid, limit=max(1, min(int(limit), 100)))
     return [{

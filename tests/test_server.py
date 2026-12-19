@@ -594,15 +594,15 @@ def test_inbound_debounce_lifecycle_cancellations(tmp_path, monkeypatch):
 
 
 def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_path, monkeypatch):
-    from core import reply_delivery
+    from core.channels_adapter import WebChannel
 
-    c = _make_debounce_client(tmp_path, monkeypatch, debounce="0.12", max_wait="1.0", bubble_delay="0.5")
+    c = _make_debounce_client(tmp_path, monkeypatch, debounce="0.12", max_wait="1.0")
     try:
         cid = c.post("/api/contacts", json={"name": "插话骑手"}).json()["id"]
         c.state.store.add_message(cid, "customer", "在吗")
 
         bubble1_paused = threading.Event()
-        resume_sleep = threading.Event()
+        resume_send = threading.Event()
         turn2_done = threading.Event()
         chat_calls: list[list[dict]] = []
 
@@ -613,20 +613,25 @@ def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_
             turn2_done.set()
             return _send_reply("南山晚班有站，自备车直接安排面试", call_id="sm-b2")
 
-        def gated_sleep(sec: float) -> None:
-            bubble1_paused.set()
-            assert resume_sleep.wait(3.0)
+        orig_send_one = WebChannel.send_one_text
+
+        def gated_send_one(self, contact_id: str, text: str, role: str | None = None):
+            msg = orig_send_one(self, contact_id, text, role=role)
+            if contact_id == cid and text == "在的":
+                bubble1_paused.set()
+                assert resume_send.wait(3.0)
+            return msg
 
         monkeypatch.setattr(llm, "chat", fake_chat)
-        monkeypatch.setattr(reply_delivery.time, "sleep", gated_sleep)
+        monkeypatch.setattr(WebChannel, "send_one_text", gated_send_one)
 
-        # 启动第 1 轮，在第 1 条气泡发出后的停顿窗口内骑手连发两条插话
+        # 启动第 1 轮，在第 1 条气泡发出后的通道发送窗口内骑手连发两条插话
         c.post(f"/api/contacts/{cid}/agent/reply").raise_for_status()
         assert bubble1_paused.wait(3.0)
 
         c.post("/api/inbound", json={"contact_id": cid, "text": "我在南山，有电动车"}).raise_for_status()
         c.post("/api/inbound", json={"contact_id": cid, "text": "想跑美团晚班"}).raise_for_status()
-        resume_sleep.set()
+        resume_send.set()
 
         assert turn2_done.wait(3.0)
         # 等待第 2 轮投递完成
@@ -641,7 +646,7 @@ def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_
         turn2_last_user = next(m["content"] for m in reversed(chat_calls[1]) if m["role"] == "user")
         assert turn2_last_user.startswith("我在南山，有电动车<sep>想跑美团晚班")
     finally:
-        resume_sleep.set()
+        resume_send.set()
         c.__exit__(None, None, None)
 
 
