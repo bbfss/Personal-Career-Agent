@@ -50,8 +50,10 @@ def build_profile_snapshot(
     doc: Any | None,
     schema: Sequence[dict[str, Any]],
     preset: str = "rider",
+    *,
+    channel_nicknames: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """将骑手档案与字段 schema 规范化为可持久化对比的快照结构。"""
+    """将联系人档案与字段 schema 规范化为可持久化对比的快照结构。"""
     if doc is None:
         return {
             "contact_id": str(contact_id),
@@ -61,9 +63,13 @@ def build_profile_snapshot(
         }
 
     meta = getattr(doc, "meta", None) or {}
+    nicknames = [str(x).strip() for x in (channel_nicknames or ()) if str(x or "").strip()]
     fields: dict[str, dict[str, Any]] = {}
     empty: list[str] = []
+    nick_spec: dict[str, Any] | None = None
     for spec in schema:
+        if str(spec.get("name") or "") == "nickname":
+            nick_spec = spec
         if not ai_readable(spec):
             continue
         name = str(spec["name"])
@@ -74,17 +80,31 @@ def build_profile_snapshot(
         elif ai_writable(spec):
             empty.append(f"{label} ({name})" if preset == "general" else name)
 
+    # 兼容未写入 meta.nickname 的存量渠道档案：若允许读取 nickname 且仅有渠道昵称，则补齐展示；
+    # 若旧档案把渠道昵称直接写进了 name，则标注尚未核实，避免误判为已登记真实姓名。
+    nick_allowed = nick_spec is None or ai_readable(nick_spec)
+    name_matches_nickname = False
+    if "nickname" not in fields and nicknames and nick_allowed:
+        if "name" not in fields:
+            label = str((nick_spec or {}).get("label") or "渠道昵称")
+            fields["nickname"] = {"label": label, "value": nicknames[0]}
+        elif str(fields["name"].get("value") or "").strip() in nicknames:
+            name_matches_nickname = True
+
     cid = str(getattr(doc, "id", None) or contact_id)
-    return {
+    snap: dict[str, Any] = {
         "contact_id": cid,
         "exists": True,
         "fields": fields,
         "empty": empty,
     }
+    if name_matches_nickname:
+        snap["name_matches_nickname"] = True
+    return snap
 
 
 def render_profile_snapshot(snapshot: dict[str, Any] | None) -> str:
-    """渲染骑手档案基线摘要（用于注入 messages[0] 静态头的 <contact-profile>）。"""
+    """渲染联系人档案基线摘要（用于注入 messages[0] 静态头的 <contact-profile>）。"""
     if not snapshot:
         return ""
     cid = str(snapshot.get("contact_id") or "")
@@ -93,10 +113,16 @@ def render_profile_snapshot(snapshot: dict[str, Any] | None) -> str:
         return f"当前{subject}：{cid}（还没有档案）"
 
     fields = snapshot.get("fields") or {}
-    lines = [
-        f"- {info.get('label', name)}（{name}）：{_format_field_value(info.get('value'))}"
-        for name, info in fields.items()
-    ]
+    has_real_name = "name" in fields and not snapshot.get("name_matches_nickname")
+    lines = []
+    for name, info in fields.items():
+        val = _format_field_value(info.get("value"))
+        suffix = ""
+        if name == "nickname" and not has_real_name:
+            suffix = "（仅平台昵称，并非已核实真实姓名）"
+        elif name == "name" and snapshot.get("name_matches_nickname"):
+            suffix = "（与渠道昵称一致，尚未核实是否为真实姓名）"
+        lines.append(f"- {info.get('label', name)}（{name}）：{val}{suffix}")
     text = f"当前{subject}档案（编号 {cid}）：\n" + ("\n".join(lines) or "- 暂无信息")
     empty = [str(x) for x in (snapshot.get("empty") or [])]
     if empty:

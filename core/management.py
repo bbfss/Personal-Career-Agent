@@ -173,9 +173,9 @@ def schema_info(s, fields=None, rev=None):
     fields = s.ws.client_schema() if fields is None else fields
     rider = s.ws.preset == "rider"
     primary = (
-        ("name", "phone", "channel", "stage", "city", "district", "address", "intended_job", "interview_at", "interview_location", "next_followup")
+        ("name", "nickname", "phone", "channel", "stage", "city", "district", "address", "intended_job", "interview_at", "interview_location", "next_followup")
         if rider
-        else ("name", "phone", "channel", "stage")
+        else ("name", "nickname", "phone", "channel", "stage")
     )
     table_defaults = (
         ("stage", "city", "intended_job", "has_ebike", "health_cert", "next_followup")
@@ -342,6 +342,7 @@ def patch_field(name: str, request: Request, body: ChangeField):
         if (
             (name == "id" and (new.get("editable") or new.get("hidden")))
             or (name == "name" and (new.get("hidden") or not new.get("editable", True) or ("required" in changes and not new.get("required"))))
+            or (name == "nickname" and (new.get("hidden") or new.get("editable")))
             or (name == "channel" and (new.get("hidden") or new.get("editable") or "options" in changes))
         ):
             raise Problem("系统字段配置无效")

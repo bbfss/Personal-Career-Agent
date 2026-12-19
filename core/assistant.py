@@ -154,7 +154,7 @@ class Lookup:
                 reason = _date_reason(flabel, fields.get(fname), today)
                 if reason:
                     reasons.append(reason)
-            rows[cid] = dict(id=cid, name=str(fields.get("name") or cid), fields=fields, stage=fields.get("stage"),
+            rows[cid] = dict(id=cid, name=str(fields.get("name") or fields.get("nickname") or cid), fields=fields, stage=fields.get("stage"),
                              agent_id=c["agent_id"], agent=agents.get(c["agent_id"], c["agent_id"]),
                              status=c["status"], channel=c["channel"] if self.channel_readable else None, reasons=reasons, last_role=c["last_role"],
                              updated_at=datetime.fromtimestamp(c["updated_at"]).isoformat())

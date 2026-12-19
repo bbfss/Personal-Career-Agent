@@ -9,10 +9,12 @@ import yaml
 from .workspace_files import atomic
 
 
-SYSTEM_FIELDS = ("id", "name", "phone", "channel", "stage", "tags")
+SYSTEM_FIELDS = ("id", "name", "nickname", "phone", "channel", "stage", "tags")
+NICKNAME_FIELD = dict(name="nickname", label="渠道昵称", type="string", editable=False)
 GENERAL_SCHEMA = [
     dict(name="id", label="编号", type="string", editable=False),
     dict(name="name", label="称呼", type="string", editable=True, required=True),
+    dict(NICKNAME_FIELD),
     dict(name="phone", label="手机号", type="string", editable=True),
     dict(name="channel", label="来源渠道", type="enum", options=["web"], editable=False),
     dict(

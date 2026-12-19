@@ -795,9 +795,12 @@ def create_app() -> FastAPI:
                     "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
                     "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
-    def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
-                       cid: str | None = None, *, account_id: str = "", fields=None, enforce_required=True,
-                       initial_status: str | None = None) -> str:
+    def _contact_display_name(meta: dict[str, Any], cid: str) -> str:
+        return str(meta.get("name") or meta.get("nickname") or cid)
+
+    def create_contact(name: str | None, phone: str | None = None, channel: str = "web", city: str | None = None,
+                       cid: str | None = None, *, nickname: str | None = None, account_id: str = "", fields=None,
+                       enforce_required=True, initial_status: str | None = None) -> str:
         prefix = "r" if S.ws.preset == "rider" else "c"
         cid = cid or f"{prefix}{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
         schema = {f["name"]: f for f in effective_client_schema()}
@@ -808,7 +811,9 @@ def create_app() -> FastAPI:
         else:
             meta.pop("stage", None)
         supplied = dict(fields or {})
-        for key, value in (("name", name), ("phone", phone), ("channel", channel), ("city", city)):
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+        clean_nick = nickname.strip() if isinstance(nickname, str) and nickname.strip() else None
+        for key, value in (("name", clean_name), ("nickname", clean_nick), ("phone", phone), ("channel", channel), ("city", city)):
             if value is not None:
                 if key in schema:
                     supplied.setdefault(key, value)
@@ -826,7 +831,8 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise management.Problem(str(exc)) from None
         meta["id"] = cid
-        if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
+        heading = clean_name or clean_nick or cid
+        if not S.ws.create_client(cid, meta, f"# {heading}\n\n"):
             raise HTTPException(409, f"客户已存在：{cid}")
         S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id, status=initial_status)
         S.store.publish({"type": "contact", "contact_id": cid})
@@ -876,12 +882,17 @@ def create_app() -> FastAPI:
                     reply_mode = str(acct_cfg.get("default_reply_mode") or "").strip().lower()
                     init_status = reply_mode if reply_mode in ("bot", "draft", "human") else None
                     cid = create_contact(
-                        display_name,
+                        None,
+                        nickname=display_name,
                         phone=clean_phone,
                         channel=channel_type,
                         account_id=event.account_id, enforce_required=False,
                         initial_status=init_status,
                     )
+                else:
+                    nick = (event.sender_name or "").strip()
+                    if nick:
+                        S.ws.set_client_system_field(cid, "nickname", nick)
                 S.store.upsert_channel_identity(
                     event.account_id,
                     event.external_user_id,
@@ -1069,7 +1080,7 @@ def create_app() -> FastAPI:
         aid = c.get("channel_account_id") or ""
         if acct_names is None and S.channels is not None:
             acct_names = {a["id"]: a["name"] for a in S.channels.list()}
-        return {"contact_id": c["contact_id"], "name": str(meta.get("name") or c["contact_id"]), "stage": meta.get("stage"),
+        return {"contact_id": c["contact_id"], "name": _contact_display_name(meta, c["contact_id"]), "stage": meta.get("stage"),
                 "channel": c["channel"], "channel_account_id": aid,
                 "account_name": (acct_names or {}).get(aid) if aid else None,
                 "status": c["status"], "unread": c["unread"],
@@ -1091,9 +1102,9 @@ def create_app() -> FastAPI:
             if account_id and (c.get("channel_account_id") or "") != account_id:
                 continue
             meta = docs.get(c["contact_id"], {})
-            name = str(meta.get("name") or c["contact_id"])
+            name = _contact_display_name(meta, c["contact_id"])
             if needle and not any(needle in str(v).lower() for v in
-                                  (name, meta.get("phone") or "", c["last_text"] or "")):
+                                  (name, meta.get("nickname") or "", meta.get("phone") or "", c["last_text"] or "")):
                 continue
             out.append(conv_item(c, meta, c["contact_id"] in open_ids, c["contact_id"] in draft_ids, acct_names))
         return out
@@ -1426,8 +1437,10 @@ def create_app() -> FastAPI:
                 if not (body.name or "").strip():
                     raise HTTPException(422, "需要 contact_id 或 name")
                 name = body.name.strip()
-                cid = next((d.id for d in S.ws.clients() if str(d.meta.get("name")) == name), None) \
-                    or create_contact(name, channel=body.channel, enforce_required=False)
+                cid = next(
+                    (d.id for d in S.ws.clients() if name in (str(d.meta.get("name") or ""), str(d.meta.get("nickname") or ""))),
+                    None,
+                ) or create_contact(name, channel=body.channel, enforce_required=False)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
         ver = S.store.turn_version(cid)

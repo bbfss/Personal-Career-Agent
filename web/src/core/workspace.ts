@@ -349,10 +349,10 @@ export function scopeTitle(conns: DeviceConn[]): string {
 
 // ---------------------------------------------------------------- 字段
 
-const SYSTEM_FIELDS = new Set(["id", "name", "phone", "channel", "stage", "tags"]);
+const SYSTEM_FIELDS = new Set(["id", "name", "nickname", "phone", "channel", "stage", "tags"]);
 export const isSystemField = (f: FieldSpec): boolean => f.system ?? SYSTEM_FIELDS.has(f.name);
 /** 始终启用的字段 */
-export const canHideField = (f: FieldSpec): boolean => !["id", "name", "channel"].includes(f.name);
+export const canHideField = (f: FieldSpec): boolean => !["id", "name", "nickname", "channel"].includes(f.name);
 export const placementOf = (f: FieldSpec) => f.placement ?? "more";
 export const fieldLabel = (fields: readonly FieldSpec[] | undefined, name: string): string =>
   fields?.find((f) => f.name === name)?.label ?? name;

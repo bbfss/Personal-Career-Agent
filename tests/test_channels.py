@@ -531,3 +531,69 @@ def test_restart_persistence_and_sqlite_v4_migration(tmp_path, monkeypatch, fake
         contact = c2.get(f"/api/contacts/{cid}").json()
         assert contact["conversation"]["channel_account_id"] == "persist-1"
         assert contact["identities"][0]["external_user_id"] == "u-p1"
+
+
+def test_channel_inbound_separates_nickname_from_real_name(client):
+    from core import agent_loop
+    from core.channels_adapter import build_channels
+    from core.tools import ToolContext
+
+    assert client.post("/api/channels", json={
+        "driver": "fake_im", "id": "im-nick", "name": "微信招聘号", "config": {"api_secret": "s1"},
+    }).status_code == 200
+
+    # 1) 渠道首条消息建档：sender_name 写入 nickname，真实姓名 name 保持为空
+    r1 = client.post("/api/channels/im-nick/webhook", json={
+        "event_id": "nick-evt-1",
+        "user_id": "u-nick-1",
+        "chat_id": "chat-nick-1",
+        "sender_name": "阳光男孩",
+        "text": "可以的，我等一下方便的时候过去",
+    })
+    assert r1.status_code == 200
+    cid = r1.json()["contact_id"]
+
+    contact = client.get(f"/api/contacts/{cid}").json()
+    assert contact["meta"]["nickname"] == "阳光男孩"
+    assert not contact["meta"].get("name")
+
+    # 会话列表兼容展示 nickname，并支持按昵称搜索
+    convs = client.get("/api/conversations", params={"q": "阳光男孩"}).json()
+    assert len(convs) == 1
+    assert convs[0]["contact_id"] == cid
+    assert convs[0]["name"] == "阳光男孩"
+
+    # <contact-profile> 明确告知 AI 这只是平台昵称且 name 尚未了解
+    S = client.state
+    ctx = ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
+    summary = agent_loop.profile_summary(ctx, cid)
+    assert "渠道昵称（nickname）：阳光男孩（仅平台昵称，并非已核实真实姓名）" in summary
+    assert "尚未了解的字段：" in summary and "name" in summary.split("尚未了解的字段：", 1)[1]
+
+    # 2) 登记真实姓名后：name 与 nickname 各自保留，列表改显真实姓名且仍可搜昵称
+    updated = client.patch(f"/api/contacts/{cid}", json={"updates": {"name": "王小明"}})
+    assert updated.status_code == 200
+    assert updated.json()["meta"]["name"] == "王小明"
+    assert updated.json()["meta"]["nickname"] == "阳光男孩"
+
+    convs_by_nick = client.get("/api/conversations", params={"q": "阳光男孩"}).json()
+    assert len(convs_by_nick) == 1 and convs_by_nick[0]["name"] == "王小明"
+
+    # 3) 对方微信改名发来新消息时，只同步更新 nickname，绝不覆盖已登记的真实姓名 name
+    r2 = client.post("/api/channels/im-nick/webhook", json={
+        "event_id": "nick-evt-2",
+        "user_id": "u-nick-1",
+        "chat_id": "chat-nick-1",
+        "sender_name": "阳光男孩2026",
+        "text": "我出发了",
+    })
+    assert r2.status_code == 200
+    contact2 = client.get(f"/api/contacts/{cid}").json()
+    assert contact2["meta"]["nickname"] == "阳光男孩2026"
+    assert contact2["meta"]["name"] == "王小明"
+
+    # 4) nickname 为受保护只读系统字段：不可停用、不可改为可编辑
+    rev = client.get("/api/client-schema").json()["revision"]
+    assert client.patch("/api/client-schema/fields/nickname", json={"revision": rev, "changes": {"hidden": True}}).status_code == 422
+    assert client.patch("/api/client-schema/fields/nickname", json={"revision": rev, "changes": {"editable": True}}).status_code == 422
+

@@ -211,7 +211,19 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
 def profile_snapshot(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
     schema = ctx.workspace.client_schema()
     preset = ctx.workspace.preset
-    snap = build_profile_snapshot(contact_id, ctx.workspace.client(contact_id), schema, preset)
+    ident_fn = getattr(ctx.store, "identities_for_contact", None)
+    nicknames = (
+        [str(i.get("sender_name") or "").strip() for i in ident_fn(contact_id) if str(i.get("sender_name") or "").strip()]
+        if callable(ident_fn)
+        else []
+    )
+    snap = build_profile_snapshot(
+        contact_id,
+        ctx.workspace.client(contact_id),
+        schema,
+        preset,
+        channel_nicknames=nicknames,
+    )
     snap.update(preset=preset, schema_revision=hashlib.sha256(json.dumps(schema, default=str).encode()).hexdigest())
     return snap
 
@@ -284,6 +296,67 @@ def system_prompt(
     )
 
 
+def _wiki_doc_title(doc: Any) -> str:
+    title = str((getattr(doc, "meta", None) or {}).get("title") or "").strip()
+    if title:
+        return title
+    path = getattr(doc, "path", None)
+    if path is not None:
+        try:
+            with path.open(encoding="utf-8") as fh:
+                first = fh.readline()
+                if first.rstrip() == "---":
+                    for line in fh:
+                        if line.rstrip() == "---":
+                            break
+                else:
+                    m = re.match(r"^#\s+(.+)$", first.strip())
+                    if m:
+                        return m.group(1).strip()
+                for idx, line in enumerate(fh):
+                    if idx >= 20:
+                        break
+                    m = re.match(r"^#\s+(.+)$", line.strip())
+                    if m:
+                        return m.group(1).strip()
+        except OSError:
+            pass
+        return path.stem
+    return ""
+
+
+def wiki_catalog_summary(ctx: ToolContext, *, max_items: int = 40) -> str:
+    """汇总当前 AI 可读的知识库标题目录，仅用于每轮动态区附加，不进入静态 System Prompt。"""
+    docs = ctx.workspace.wiki_docs(actor="agent", metadata_only=True)
+    if not docs:
+        return ""
+    wiki_root = ctx.workspace.wiki_dir
+    general_titles: list[str] = []
+    seen_titles: set[str] = set()
+    job_count = 0
+    for doc in docs:
+        try:
+            rel = doc.path.relative_to(wiki_root).as_posix()
+        except ValueError:
+            rel = doc.path.name
+        if rel.startswith("jobs/"):
+            job_count += 1
+            continue
+        title = " ".join(_wiki_doc_title(doc).split())
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            general_titles.append(title)
+    lines: list[str] = []
+    if general_titles:
+        shown = general_titles[:max_items]
+        extra = len(general_titles) - len(shown)
+        suffix = f"（另有 {extra} 篇可用 search_wiki 按关键词检索）" if extra > 0 else ""
+        lines.append(f"- 文档：{'、'.join(shown)}{suffix}")
+    if job_count > 0:
+        lines.append(f'- 岗位目录：共 {job_count} 篇（查询岗位时调用 search_wiki(category="jobs")）')
+    return "\n".join(lines)
+
+
 def turn_context(
     ctx: ToolContext,
     contact_id: str,
@@ -292,6 +365,8 @@ def turn_context(
     query: str = "",
     current_time: str = "",
     contact_profile_update: str | None = None,
+    wiki_catalog: str | None = None,
+    has_wiki_search_tool: bool | None = None,
     reply_rhythm: str = "",
     turn_instruction: str = "",
     context_messages: Sequence[dict[str, Any]] | None = None,
@@ -300,11 +375,19 @@ def turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
+    if wiki_catalog is None:
+        can_search_wiki = (
+            has_wiki_search_tool
+            if has_wiki_search_tool is not None
+            else "search_wiki" in {t["function"]["name"] for t in tools_for(ctx, staff)}
+        )
+        wiki_catalog = wiki_catalog_summary(ctx) if can_search_wiki else ""
     return render_turn_context(
         "external",
         preset=ctx.workspace.preset,
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
         contact_profile_update=contact_profile_update,
+        wiki_catalog=wiki_catalog,
         reply_rhythm=reply_rhythm,
         turn_instruction=turn_instruction,
     )
@@ -1174,6 +1257,7 @@ def _prepare_turn(
         staff,
         query=last_user,
         contact_profile_update=profile_update,
+        has_wiki_search_tool="search_wiki" in {t["function"]["name"] for t in tools},
         reply_rhythm=rhythm,
         context_messages=hist,
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),

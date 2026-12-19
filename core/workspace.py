@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-from .workspace_config import config
+from .workspace_config import NICKNAME_FIELD, config
 from .workspace_files import recover
 
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
@@ -327,7 +327,11 @@ class Workspace:
         with self.transaction():
             p = self.clients_dir / "_schema.yaml"
             data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
-            return list((data or {}).get("fields", []))
+            fields = list((data or {}).get("fields", []))
+            if fields and not any(isinstance(f, dict) and f.get("name") == "nickname" for f in fields):
+                idx = next((i + 1 for i, f in enumerate(fields) if isinstance(f, dict) and f.get("name") == "name"), 1)
+                fields.insert(min(idx, len(fields)), dict(NICKNAME_FIELD))
+            return fields
 
     def client_path(self, client_id: str) -> Path:
         if not re.fullmatch(r"[\w\-.]+", client_id) or client_id.startswith("."):
@@ -397,6 +401,18 @@ class Workspace:
                 doc.body = (body + ("\n\n## 变更记录\n" if "## 变更记录" not in body else "\n") + log + "\n")
                 write_doc(doc)
             return doc
+
+    def set_client_system_field(self, client_id: str, key: str, value: Any) -> bool:
+        """同步写入受信任的系统只读档案字段（如渠道昵称），值未变时不写盘也不刷变更记录。"""
+        with self.transaction():
+            doc = self.client(client_id)
+            if doc is None:
+                return False
+            if doc.meta.get(key) == value:
+                return False
+            doc.meta[key] = value
+            write_doc(doc)
+            return True
 
     def safe_file(self, rel: str) -> Path:
         """send_file 只能发送 files/ 目录内的文件。"""
