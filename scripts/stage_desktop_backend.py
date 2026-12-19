@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import argparse
-import compileall
 import hashlib
 import json
 import os
@@ -69,7 +68,8 @@ def stage_backend(dest: Path) -> None:
         dst = dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-    compileall.compile_dir(dest, quiet=1, force=True)
+    # 不在这里用构建机的 python 预编译：版本可能与内置解释器不同（曾打进无用的 cpython-315.pyc）。
+    # 带内置 Python 打包时由 precompile_bytecode() 用内置解释器统一编译。
     verify_no_leaks(dest)
     print(f"[stage_desktop_backend] staged {len(files)} whitelisted files -> {dest}")
 
@@ -172,13 +172,70 @@ def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
     return py_bin
 
 
+def purge_bytecode(*roots: Path) -> int:
+    """删除旧的 __pycache__：可能是别的解释器版本编译的，或是上次冒烟检查按时间戳写下的。"""
+    removed = 0
+    for root in roots:
+        for cache in sorted(root.rglob("__pycache__"), reverse=True):
+            if cache.is_dir():
+                shutil.rmtree(cache)
+                removed += 1
+    return removed
+
+
+def precompile_bytecode(py_bin: Path, backend_dest: Path, python_dest: Path) -> None:
+    """用内置解释器把后端与运行时全部预编译成 checked-hash 字节码。
+
+    安装后的包体会被 codesign 封存，运行期不允许再写 __pycache__（桌面端以
+    PYTHONDONTWRITEBYTECODE=1 启动）。checked-hash 按源码内容校验，不依赖打包、
+    复制、解压后的文件时间戳，因此运行期能直接读用这些 .pyc。
+    """
+    purge_bytecode(backend_dest, python_dest)
+    base = [str(py_bin), "-m", "compileall", "-q", "-f", "-j", "0", "--invalidation-mode", "checked-hash"]
+    env = {**os.environ, "PYTHONNOUSERSITE": "1"}
+    # 自有后端必须全部编译成功
+    subprocess.check_call([*base, str(backend_dest)], env=env)
+    # 运行时里的第三方测试/示例文件可能本身无法编译，个别失败只会退回内存编译，不阻断打包
+    res = subprocess.run([*base, str(python_dest)], env=env, stdout=subprocess.DEVNULL)
+    if res.returncode != 0:
+        print("[stage_desktop_backend] warning: some runtime files could not be precompiled; they will compile in memory at runtime")
+    print(f"[stage_desktop_backend] precompiled checked-hash bytecode with bundled interpreter ({py_bin})")
+
+
+def tree_snapshot(*roots: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for root in roots:
+        for path in root.rglob("*"):
+            if path.is_file() or path.is_symlink():
+                st = path.lstat()
+                snap[str(path)] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+def assert_tree_unchanged(before: dict[str, tuple[int, int]], after: dict[str, tuple[int, int]]) -> None:
+    """冒烟检查等同首次启动：包体内若多出或改动文件，签名后的安装包运行时同样会被破坏。"""
+    added = sorted(set(after) - set(before))
+    changed = sorted(k for k in set(after) & set(before) if after[k] != before[k])
+    removed = sorted(set(before) - set(after))
+    if added or changed or removed:
+        sample = (added + changed + removed)[:10]
+        raise RuntimeError(
+            "打包校验失败：运行内置 Python 改动了将被签名的包体文件"
+            f"（新增 {len(added)}、改动 {len(changed)}、删除 {len(removed)}），例如：{sample}。"
+            "Python 子进程须以 PYTHONDONTWRITEBYTECODE=1 启动，并先执行 precompile_bytecode()。"
+        )
+
+
 def smoke_check_staged(py_bin: Path, backend_dest: Path) -> None:
-    """在 staged backend 目录内脱离源码仓库运行 --check，确保打包树自身完整可用。"""
+    """在 staged backend 目录内脱离源码仓库运行 --check，确保打包树自身完整可用。
+    环境与桌面端 pythonChildEnv() 一致：不写字节码。"""
     env = {
         **os.environ,
         "PYTHONPATH": str(backend_dest),
         "PYTHONNOUSERSITE": "1",
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PCA_BUNDLED_RUNTIME": "1",
     }
     for mode in ("remote", "agent"):
         subprocess.check_call(
@@ -207,8 +264,12 @@ def main(argv: list[str] | None = None) -> int:
     backend_dest = args.dest.resolve()
     stage_backend(backend_dest)
     if args.python_dest is not None:
-        py_bin = stage_python(args.python_dest.resolve(), python_spec=args.python_spec)
+        python_dest = args.python_dest.resolve()
+        py_bin = stage_python(python_dest, python_spec=args.python_spec)
+        precompile_bytecode(py_bin, backend_dest, python_dest)
+        before = tree_snapshot(backend_dest, python_dest)
         smoke_check_staged(py_bin, backend_dest)
+        assert_tree_unchanged(before, tree_snapshot(backend_dest, python_dest))
     return 0
 
 

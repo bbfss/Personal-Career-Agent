@@ -545,7 +545,7 @@ function probePythonImport(importExpr: string, forceRefresh = false): boolean {
       timeout: 2000,
       windowsHide: true,
       stdio: "ignore",
-      env: { ...process.env, PATH: extendedPath() },
+      env: pythonChildEnv(),
     });
     ok = res.status === 0;
   } catch {
@@ -1148,13 +1148,10 @@ function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
     return;
   }
   const hostName = os.hostname() || "ServiceAgent-Desktop";
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PATH: extendedPath(),
+  const env = pythonChildEnv({
     PYTHONPATH: runtime.backendDir,
-    PYTHONUTF8: "1",
     PCA_BRIDGE_TOKEN: token,
-  };
+  });
   if (target.useLocalToken && localToken) {
     env.PCA_LOCAL_TOKEN = localToken;
   } else {
@@ -1402,6 +1399,26 @@ async function restoreSavedWeChatBridges(): Promise<void> {
 
 // ---------------------------------------------------------------- 内置 Python 宿主托管
 
+/**
+ * 所有 Python 子进程（内置后台、微信桥、依赖探测）统一用这份环境启动。
+ * PYTHONDONTWRITEBYTECODE=1：安装后的 Resources/backend 与 Resources/python 已被 codesign 封存，
+ * Python 默认导入时会在源码旁写 __pycache__，首次运行就让 `codesign --verify --strict` 报 "file added"。
+ * 字节码已在打包阶段用内置解释器预编译（scripts/stage_desktop_backend.py），运行期只读不写。
+ * 子进程继承此变量，后台再起的 Python 子进程同样不写。tests/test_desktop_bundle_bytecode.py 守护。
+ */
+function pythonChildEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: extendedPath(),
+    PYTHONUTF8: "1",
+    ...extra,
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+  if (app.isPackaged) env.PCA_BUNDLED_RUNTIME = "1";
+  else delete env.PCA_BUNDLED_RUNTIME;
+  return env;
+}
+
 function resolveBundledRuntime(): { python: string; backendDir: string } | null {
   if (app.isPackaged) {
     const py = path.join(
@@ -1542,18 +1559,15 @@ async function startHost(mode: DesktopRole): Promise<void> {
 
   await stopHost();
 
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PATH: extendedPath(),
+  const env = pythonChildEnv({
     PYTHONPATH: runtime.backendDir,
-    PYTHONUTF8: "1",
     PCA_DEVICE_DIR: deviceDir,
     PCA_WORKSPACE: workspaceDir,
     PCA_DB: dbPath,
     PCA_LOCAL_TOKEN: localToken,
     PCA_BIND_HOST: bindHost,
     PORT: String(desiredPort),
-  };
+  });
 
   const trySpawn = (port: number) =>
     new Promise<{ proc: ChildProcessWithoutNullStreams; port: number }>((resolve, reject) => {
