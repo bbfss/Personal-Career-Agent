@@ -1244,7 +1244,11 @@ export async function unlinkIdentity(id: string) {
   return refreshDirectory();
 }
 
-export async function updateAccountProfile(body: { display_name?: string; avatar?: string | null }): Promise<CloudAccount> {
+export async function updateAccountProfile(body: {
+  display_name?: string;
+  avatar?: string | null;
+  push_login_enabled?: boolean;
+}): Promise<CloudAccount> {
   const endpoint = desktop() ? "/api/account/profile" : "/api/cp/me";
   const res = await api<{ account: CloudAccount }>("PATCH", endpoint, body);
   patch({ account: res.account });

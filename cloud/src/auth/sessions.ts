@@ -152,12 +152,21 @@ export async function identityAccount(
   }
   return account
 }
-export const accountFor = async (c: Ctx, id: string) =>
-  (
+export const accountFor = async (c: Ctx, id: string) => {
+  const row = (
     await c
       .get('db')
-      .rows('SELECT id,display_name,contact_email,avatar,created_at FROM accounts WHERE id=?', id)
+      .rows<{
+        id: string
+        display_name: string
+        contact_email: string | null
+        avatar: string | null
+        push_login_enabled?: number
+        created_at: number
+      }>('SELECT id,display_name,contact_email,avatar,push_login_enabled,created_at FROM accounts WHERE id=?', id)
   )[0]
+  return row ? { ...row, push_login_enabled: row.push_login_enabled !== 0 } : undefined
+}
 export async function issue(
   c: Ctx,
   id: string,
@@ -215,9 +224,12 @@ export function sessions(app: App) {
   })
   app.patch('/api/cp/me', async (c) => {
     const { account_id } = await session(c)
-    const body = await c.req.json<{ display_name?: unknown; avatar?: unknown }>().catch(() => ({} as Record<string, unknown>))
+    const body = await c.req
+      .json<{ display_name?: unknown; avatar?: unknown; push_login_enabled?: unknown }>()
+      .catch(() => ({} as Record<string, unknown>))
     const sets: string[] = []
     const params: unknown[] = []
+    let disablePendingPush = false
     if ('display_name' in body) {
       if (typeof body.display_name !== 'string') fail('INVALID_DISPLAY_NAME', 400)
       const cleaned = body.display_name.normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim()
@@ -239,10 +251,25 @@ export function sessions(app: App) {
         fail('INVALID_AVATAR', 400)
       }
     }
+    if ('push_login_enabled' in body) {
+      if (typeof body.push_login_enabled !== 'boolean') fail('INVALID_REQUEST', 400)
+      sets.push('push_login_enabled=?')
+      params.push(body.push_login_enabled ? 1 : 0)
+      if (!body.push_login_enabled) disablePendingPush = true
+    }
     if (sets.length) {
       sets.push('updated_at=?')
       params.push(c.get('now'), account_id)
       await c.get('db').run(`UPDATE accounts SET ${sets.join(',')} WHERE id=?`, ...params)
+    }
+    if (disablePendingPush) {
+      await c
+        .get('db')
+        .run(
+          "UPDATE enroll_requests SET status='expired',updated_at=? WHERE account_id=? AND poll_token_hash IS NOT NULL AND status IN ('pending','challenged')",
+          c.get('now'),
+          account_id,
+        )
     }
     return c.json({ account: await accountFor(c, account_id) })
   })

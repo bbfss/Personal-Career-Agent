@@ -96,6 +96,8 @@ export interface CloudAccount {
   display_name: string;
   contact_email: string | null;
   avatar?: string | null;
+  /** 是否允许新设备通过已登录设备远程确认登录（默认 true） */
+  push_login_enabled?: boolean;
   created_at: number;
 }
 

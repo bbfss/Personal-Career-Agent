@@ -1,0 +1,1 @@
+ALTER TABLE accounts ADD COLUMN push_login_enabled INTEGER NOT NULL DEFAULT 1;

@@ -27,9 +27,11 @@ import {
   getConvState,
   normalizeDeviceKey,
   parseFieldText,
+  setScope,
   sourceLabel,
   useClient,
   useConnections,
+  useConvStore,
   useDeviceConn,
   useDeviceKey,
   useWorkspaceRevision,
@@ -38,6 +40,7 @@ import {
   type DevicePlatform,
   type FieldSpec,
   type ResourceSource,
+  type Scope,
 } from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
@@ -195,29 +198,39 @@ export function NoWriteTarget({ conns, label, outdated, waiting, onBack }: {
   </Empty>;
 }
 
-/** 作用域页面统一设备选择器：仅列出已连接在线设备，且仅多台在线（或当前位于断开设备需切走）时出现 */
+/** 作用域页面统一设备选择器：仅列出已连接在线设备，且仅多台在线（或当前位于断开设备需切走）时出现；allowAll 时默认跟随全局「全部设备」范围 */
 export function DeviceScopeSelect({
   page,
   device,
   onChange,
+  onScopeChange,
+  allowAll = false,
   operateOnly,
   className,
 }: {
   page: string;
   device?: DeviceKey;
   onChange?: (next: DeviceKey) => void;
+  onScopeChange?: (next: Scope) => void;
+  allowAll?: boolean;
   operateOnly?: boolean;
   className?: string;
 }) {
   const ctxDevice = useDeviceKey();
-  const current = normalizeDeviceKey(device ?? ctxDevice);
+  const globalScope = useConvStore((s) => s.scope);
+  const current: Scope = allowAll && device === undefined
+    ? globalScope
+    : normalizeDeviceKey(device ?? ctxDevice);
   const connections = useConnections();
   const online = connections.filter((c) => c.enabled && c.status.phase === "online");
-  const activeConn = online.find((c) => c.key === current) ?? connections.find((c) => c.enabled && c.key === current);
-  const activeOnline = !!activeConn && activeConn.status.phase === "online";
-  if (online.length === 0 || (online.length <= 1 && (activeOnline || current === "local"))) return null;
+  const isAll = allowAll && current === "all";
+  const activeConn = isAll
+    ? undefined
+    : online.find((c) => c.key === current) ?? connections.find((c) => c.enabled && c.key === current);
+  const activeOnline = isAll ? online.length > 0 : !!activeConn && activeConn.status.phase === "online";
+  if (online.length === 0 || (online.length <= 1 && (activeOnline || current === "local" || current === "all"))) return null;
   const ROUTE_TEXT: Record<string, string> = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", ssh: "SSH", connect: "云中继", direct: "直连" };
-  const options: SelectOption[] = online.map((c) => {
+  const deviceOptions: SelectOption[] = online.map((c) => {
     const readOnly = !c.scopes.includes("operate");
     const suffix = readOnly ? "只读" : "";
     const disabled = c.key !== current && !!operateOnly && !c.canOperate;
@@ -242,26 +255,62 @@ export function DeviceScopeSelect({
       ),
     };
   });
-  const activeLabel = resolveSelectOption(options, current)?.label ?? (activeConn ? `${activeConn.name} · 未连接` : "选择在线设备");
+  const options: SelectOption[] = allowAll && online.length > 1
+    ? [
+        {
+          value: "all",
+          label: "全部设备",
+          content: (
+            <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Network className="h-3.5 w-3.5 text-muted" />
+                <span className="truncate">全部设备</span>
+              </span>
+              <span className="shrink-0 rounded-full border border-line bg-sunken px-1.5 py-px text-[10px] leading-3.5 tabular-nums text-muted">
+                {online.length} 台在线
+              </span>
+            </span>
+          ),
+        },
+        ...deviceOptions,
+      ]
+    : deviceOptions;
+  const activeLabel = isAll
+    ? "全部设备"
+    : resolveSelectOption(options, current)?.label ?? (activeConn ? `${activeConn.name} · 未连接` : "选择在线设备");
   return (
     <Select
       variant="compact"
       placement="bottom-end"
       matchWidth={false}
-      menuClassName="min-w-48"
-      title="当前管理设备"
+      menuClassName="min-w-52"
+      title={allowAll ? "筛选显示设备" : "当前管理设备"}
       aria-label="选择设备"
-      wrapperClassName={cx("max-w-[200px]", className)}
+      wrapperClassName={cx("max-w-[220px]", className)}
       className="h-7 w-full rounded-md border-line px-2 text-2xs"
       value={current}
       options={options}
       onChange={(next) => {
+        if (allowAll) {
+          const nextScope = next as Scope;
+          if (onScopeChange) {
+            onScopeChange(nextScope);
+          } else {
+            setScope(nextScope);
+            go(page, undefined, nextScope === "all" ? undefined : nextScope);
+          }
+          return;
+        }
         if (onChange) onChange(next as DeviceKey);
         else go(page, undefined, next as DeviceKey);
       }}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <DeviceIcon platform={activeConn?.platform} className="h-3.5 w-3.5 text-muted" />
+        {isAll ? (
+          <Network className="h-3.5 w-3.5 shrink-0 text-muted" />
+        ) : (
+          <DeviceIcon platform={activeConn?.platform} className="h-3.5 w-3.5 text-muted" />
+        )}
         <span className="truncate">{activeLabel}</span>
       </span>
     </Select>

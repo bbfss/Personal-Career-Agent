@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
   useClient, useConnections, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type DeviceConn, type DeviceKey,
@@ -194,29 +194,26 @@ const modelTone = (m: ModelService): [Tone, string] =>
   m.enabled === false ? ["off", "已停用"] : (m.usable ?? (!!m.base_url && !!m.model)) ? ["ok", "可用"] : ["warn", "配置不完整"];
 
 function ChatModels({ routeId }: { routeId?: string }) {
-  const { device, conn, client, guard, readOnly: routeReadOnly } = useScope();
+  const { device, conn, readOnly: routeReadOnly } = useScope();
   const scopedConns = useScopedOnlineConns();
-  const isMulti = !routeId && scopedConns.length > 1;
-  const { sources: multiSources, reload: reloadMulti } = useDeviceResources(isMulti ? scopedConns : NO_CONNS, CHAT_MODELS_SPEC);
-  const [models, setModels] = useState<ModelService[]>();
-  const [agents, setAgents] = useState<AgentSummary[]>();
-  const [error, setError] = useState("");
+  const activeConns = useMemo(
+    () => (scopedConns.some((c) => c.status.phase === "online") ? scopedConns : conn ? [conn] : scopedConns),
+    [scopedConns, conn],
+  );
+  const resourceConns = useMemo(
+    () => (routeId ? (conn ? [conn] : NO_CONNS) : activeConns),
+    [routeId, conn, activeConns],
+  );
+  const isMulti = !routeId && activeConns.length > 1;
+  const { sources, reload: reloadSources } = useDeviceResources(resourceConns, CHAT_MODELS_SPEC);
   const load = useCallback(() => {
-    if (isMulti) {
-      void reloadMulti();
-      return;
-    }
-    setError("");
-    const live = guard();
-    Promise.all([client.models(), client.agents()]).then(([m, a]) => { if (live()) { setModels(m); setAgents(a); } }).catch((e) => { if (live()) setError(errText(e)); });
-  }, [isMulti, reloadMulti, guard, client]);
-  useEffect(() => {
-    if (!isMulti) load();
-  }, [isMulti, load]);
+    void reloadSources();
+  }, [reloadSources]);
 
   const kind = newKind(routeId);
-  const model = !isMulti ? models?.find((m) => m.id === routeId) : undefined;
-  const writableTargets = scopedConns.filter((c) => c.canOperate);
+  const detailSource = routeId ? sources[0] : undefined;
+  const model = routeId && !kind ? detailSource?.data?.models.find((m) => m.id === routeId) : undefined;
+  const writableTargets = activeConns.filter((c) => c.canOperate);
   if (kind || model) {
     return (
       <ModelEditor
@@ -231,9 +228,10 @@ function ChatModels({ routeId }: { routeId?: string }) {
   }
 
   type ScopedModel = { model: ModelService; users: number; conn?: DeviceConn; deviceKey: DeviceKey };
-  const items: ScopedModel[] | undefined = isMulti
-    ? (multiSources.some((s) => s.data !== null) || multiSources.every((s) => !s.loading)
-      ? multiSources.flatMap((s) => {
+  const singleSource = !isMulti ? sources[0] : undefined;
+  const items: ScopedModel[] | undefined =
+    sources.some((s) => s.data !== null) || sources.every((s) => !s.loading)
+      ? sources.flatMap((s) => {
         const list = s.data?.models ?? [];
         const ag = s.data?.agents ?? [];
         return list.map((m) => ({
@@ -243,17 +241,13 @@ function ChatModels({ routeId }: { routeId?: string }) {
           deviceKey: s.conn.key,
         }));
       })
-      : undefined)
-    : models?.map((m) => ({
-      model: m,
-      users: agents?.filter((a) => a.model.provider === m.id).length ?? 0,
-      conn,
-      deviceKey: device,
-    }));
+      : undefined;
 
-  const readOnly = isMulti ? writableTargets.length === 0 : routeReadOnly;
-  const defaultTarget = writableTargets.find((c) => c.key === device)?.key ?? writableTargets[0]?.key ?? device;
-  const failedSources = isMulti ? multiSources.filter((s) => s.error) : [];
+  const readOnly = activeConns.length ? writableTargets.length === 0 : routeReadOnly;
+  const defaultTarget = writableTargets.find((c) => c.key === device)?.key ?? writableTargets[0]?.key ?? activeConns[0]?.key ?? device;
+  const failedSources = isMulti ? sources.filter((s) => s.error) : [];
+  const pendingSources = isMulti ? sources.filter((s) => s.loading) : [];
+  const singleError = !isMulti ? (singleSource?.error ?? "") : "";
 
   return <ModelsPage tab="chat" readOnly={readOnly} targetDevice={defaultTarget}>
     {failedSources.length > 0 && (
@@ -261,15 +255,30 @@ function ChatModels({ routeId }: { routeId?: string }) {
         {failedSources.map((s) => (
           <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-2 text-2xs text-danger">
             <span>{s.conn.name}：{s.error}</span>
-            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadMulti(s.conn)}>重试</button>
+            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadSources(s.conn)}>重试</button>
           </p>
         ))}
       </div>
     )}
-    <LoadState error={isMulti ? "" : error} retry={load} loading={!items}>
+    <LoadState error={singleError} retry={load} loading={routeId ? !!detailSource?.loading : !items}>
       {routeId ? <Empty icon={<Server />} title="未找到模型服务"><a className="btn-outline" href={href("models", undefined, device)}>返回模型服务</a></Empty>
-        : !items?.length ? <EmptyKinds page="models" title="还没有对话模型" readOnly={readOnly} targetDevice={defaultTarget} />
+        : !items?.length ? (
+          pendingSources.length > 0 ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-muted" role="status">
+              <Spinner className="h-4 w-4" />
+              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
+            </div>
+          ) : (
+            <EmptyKinds page="models" title="还没有对话模型" readOnly={readOnly} targetDevice={defaultTarget} />
+          )
+        )
         : <>
+          {pendingSources.length > 0 && (
+            <p className="mb-4 flex items-center gap-1.5 text-2xs text-muted" role="status">
+              <Spinner className="h-3 w-3" />
+              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
+            </p>
+          )}
           {(["local", "remote"] as const).map((k) => {
             const list = items.filter((item) => item.model.kind === k);
             return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
@@ -606,30 +615,27 @@ function testText(r: EmbeddingTest) {
 }
 
 function EmbeddingModels({ routeId }: { routeId?: string }) {
-  const { device, conn, client, guard, readOnly: routeReadOnly } = useScope();
+  const { device, conn, client, readOnly: routeReadOnly } = useScope();
   const scopedConns = useScopedOnlineConns();
-  const isMulti = !routeId && scopedConns.length > 1;
-  const { sources: multiSources, reload: reloadMulti } = useDeviceResources(isMulti ? scopedConns : NO_CONNS, EMBEDDING_MODELS_SPEC);
-  const [items, setItems] = useState<EmbeddingService[]>();
-  const [agents, setAgents] = useState<AgentSummary[]>();
-  const [error, setError] = useState("");
+  const activeConns = useMemo(
+    () => (scopedConns.some((c) => c.status.phase === "online") ? scopedConns : conn ? [conn] : scopedConns),
+    [scopedConns, conn],
+  );
+  const resourceConns = useMemo(
+    () => (routeId ? (conn ? [conn] : NO_CONNS) : activeConns),
+    [routeId, conn, activeConns],
+  );
+  const isMulti = !routeId && activeConns.length > 1;
+  const { sources, reload: reloadSources, update: updateSource } = useDeviceResources(resourceConns, EMBEDDING_MODELS_SPEC);
   const [switching, setSwitching] = useState<string>();
   const load = useCallback(() => {
-    if (isMulti) {
-      void reloadMulti();
-      return;
-    }
-    setError("");
-    const live = guard();
-    Promise.all([client.embeddings(), client.agents()]).then(([e, a]) => { if (live()) { setItems(e); setAgents(a); } }).catch((e) => { if (live()) setError(errText(e)); });
-  }, [isMulti, reloadMulti, guard, client]);
-  useEffect(() => {
-    if (!isMulti) load();
-  }, [isMulti, load]);
+    void reloadSources();
+  }, [reloadSources]);
 
   const preset = newKind(routeId);
-  const item = !isMulti ? items?.find((e) => e.id === routeId) : undefined;
-  const writableTargets = scopedConns.filter((c) => c.canOperate);
+  const detailSource = routeId ? sources[0] : undefined;
+  const item = routeId && !preset ? detailSource?.data?.items.find((e) => e.id === routeId) : undefined;
+  const writableTargets = activeConns.filter((c) => c.canOperate);
   if (preset || item) {
     return (
       <EmbeddingEditor
@@ -644,9 +650,10 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
   }
 
   type ScopedEmbedding = { item: EmbeddingService; users: number; conn?: DeviceConn; deviceKey: DeviceKey };
-  const scopedItems: ScopedEmbedding[] | undefined = isMulti
-    ? (multiSources.some((s) => s.data !== null) || multiSources.every((s) => !s.loading)
-      ? multiSources.flatMap((s) => {
+  const singleSource = !isMulti ? sources[0] : undefined;
+  const scopedItems: ScopedEmbedding[] | undefined =
+    sources.some((s) => s.data !== null) || sources.every((s) => !s.loading)
+      ? sources.flatMap((s) => {
         const list = s.data?.items ?? [];
         const ag = s.data?.agents ?? [];
         return list.map((e) => ({
@@ -656,13 +663,7 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
           deviceKey: s.conn.key,
         }));
       })
-      : undefined)
-    : items?.map((e) => ({
-      item: e,
-      users: agents?.filter((a) => a.model.embedding === e.id).length ?? 0,
-      conn,
-      deviceKey: device,
-    }));
+      : undefined;
 
   const activate = async (entry: ScopedEmbedding) => {
     const entryConn = entry.conn ?? conn;
@@ -673,10 +674,12 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
     setSwitching(switchKey);
     try {
       await entryClient.activateEmbedding(entry.item.id);
-      if (isMulti && entryConn) {
-        await reloadMulti(entryConn);
-      } else {
-        setItems((all) => all?.map((x) => ({ ...x, active: x.id === entry.item.id })));
+      if (entryConn) {
+        updateSource(entryConn, (prev) => ({
+          ...prev,
+          items: prev.items.map((x) => ({ ...x, active: x.id === entry.item.id })),
+        }));
+        await reloadSources(entryConn);
       }
       toast(`默认向量模型已切换为「${entry.item.label}」`, "ok");
     } catch (err) {
@@ -686,10 +689,12 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
     }
   };
 
-  const readOnly = isMulti ? writableTargets.length === 0 : routeReadOnly;
-  const defaultTarget = writableTargets.find((c) => c.key === device)?.key ?? writableTargets[0]?.key ?? device;
-  const failedSources = isMulti ? multiSources.filter((s) => s.error) : [];
-  const active = !isMulti ? items?.find((e) => e.active) : undefined;
+  const readOnly = activeConns.length ? writableTargets.length === 0 : routeReadOnly;
+  const defaultTarget = writableTargets.find((c) => c.key === device)?.key ?? writableTargets[0]?.key ?? activeConns[0]?.key ?? device;
+  const failedSources = isMulti ? sources.filter((s) => s.error) : [];
+  const pendingSources = isMulti ? sources.filter((s) => s.loading) : [];
+  const singleError = !isMulti ? (singleSource?.error ?? "") : "";
+  const active = !isMulti ? singleSource?.data?.items.find((e) => e.active) : undefined;
 
   return <ModelsPage tab="embeddings" readOnly={readOnly} targetDevice={defaultTarget}>
     {failedSources.length > 0 && (
@@ -697,22 +702,39 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
         {failedSources.map((s) => (
           <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-2 text-2xs text-danger">
             <span>{s.conn.name}：{s.error}</span>
-            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadMulti(s.conn)}>重试</button>
+            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadSources(s.conn)}>重试</button>
           </p>
         ))}
       </div>
     )}
-    <LoadState error={isMulti ? "" : error} retry={load} loading={!scopedItems}>
+    <LoadState error={singleError} retry={load} loading={routeId ? !!detailSource?.loading : !scopedItems}>
       {routeId ? <Empty title="未找到向量模型"><a className="btn-outline" href={href("embeddings", undefined, device)}>返回向量模型</a></Empty>
-        : !scopedItems?.length ? <EmptyKinds page="embeddings" title="还没有向量模型" readOnly={readOnly} targetDevice={defaultTarget} />
+        : !scopedItems?.length ? (
+          pendingSources.length > 0 ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-muted" role="status">
+              <Spinner className="h-4 w-4" />
+              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
+            </div>
+          ) : (
+            <EmptyKinds page="embeddings" title="还没有向量模型" readOnly={readOnly} targetDevice={defaultTarget} />
+          )
+        )
         : <>
-          <p className="mb-4 text-[13px] text-muted">
-            {isMulti
-              ? "每台服务端各自维护一个默认向量模型。"
-              : active
-                ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。</>
-                : "选择一个默认向量模型。"}
-          </p>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
+            <p>
+              {isMulti
+                ? "每台服务端各自维护一个默认向量模型。"
+                : active
+                  ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。</>
+                  : "选择一个默认向量模型。"}
+            </p>
+            {pendingSources.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 text-2xs text-muted" role="status">
+                <Spinner className="h-3 w-3" />
+                正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…
+              </span>
+            )}
+          </div>
           <div role="radiogroup" aria-label="默认向量模型">
             {(["local", "remote"] as const).map((k) => {
               const list = scopedItems.filter((entry) => entry.item.kind === k);

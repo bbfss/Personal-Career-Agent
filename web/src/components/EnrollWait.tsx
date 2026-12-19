@@ -66,6 +66,7 @@ const ERRORS: Record<string, string> = {
   LAST_FULL_MEMBER: "这是账号里最后一台管理员设备，无法移出",
   UNAUTHORIZED_SIGNER: "当前设备没有执行此操作的权限",
   NO_TRUSTED_DEVICE: "该邮箱暂无可批准的已登录设备，请使用邮箱验证码或第三方登录",
+  PUSH_LOGIN_DISABLED: "该账号已关闭「其他设备确认登录」，请使用邮箱验证码或第三方登录",
   DEVICE_ALREADY_ENROLLED: "此设备已在该账号中，请改用邮箱验证码或第三方登录",
   INVALID_PUSH_SESSION: "登录请求已失效，请重新发起",
   TOO_MANY_ATTEMPTS: "验证码错误次数过多，请重新发起",

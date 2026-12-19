@@ -6,13 +6,14 @@ import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
 import mig06 from '../migrations/0006_account_avatar.sql?raw'
+import mig07 from '../migrations/0007_push_login_enabled.sql?raw'
 import { jcsDumps } from '../../web/src/core/cp-types'
 import { computePin6Tag, pin6SigParts } from '../../web/src/core/tunnel/fleet'
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { base64, issuer, sign, utf8 } from '../src/jwt'
 
-const migration = [mig01, mig02, mig03, mig04, mig05, mig06].join('\n')
+const migration = [mig01, mig02, mig03, mig04, mig05, mig06, mig07].join('\n')
 const nodeSqlite = 'node:sqlite'
 const { DatabaseSync } = await import(nodeSqlite)
 const account = vectors.identities.account_id
@@ -78,7 +79,7 @@ async function setup() {
     )
 
   expect((await api('/api/cp/fleet/log', v.genesis_entry, ownerToken)).status).toBe(200)
-  return { api, db, env, now, ownerToken, approverKey, approverPub, roomNotifier }
+  return { app, api, db, env, now, ownerToken, approverKey, approverPub, roomNotifier }
 }
 
 it('completes end-to-end web remote push login via pin6 approval and issues HttpOnly cookie session', async () => {
@@ -475,4 +476,65 @@ it('cancels pending push login, reports online approver count, enforces reauth_a
     account,
   )
   expect(sessRow.reauth_at).toBe(0)
+})
+
+it('defaults push_login_enabled to true and blocks /api/auth/push/start when disabled via PATCH /api/cp/me', async () => {
+  const { app, api, env, ownerToken, db } = await setup()
+  const me1 = await app.request(issuer + '/api/cp/me', {
+    headers: { Authorization: 'Bearer ' + ownerToken },
+  }, env)
+  expect(me1.status).toBe(200)
+  expect((await me1.json<{ account: { push_login_enabled: boolean } }>()).account.push_login_enabled).toBe(true)
+
+  // Disable push login via PATCH /api/cp/me
+  const offRes = await app.request(issuer + '/api/cp/me', {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + ownerToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ push_login_enabled: false }),
+  }, env)
+  expect(offRes.status).toBe(200)
+  expect((await offRes.json<{ account: { push_login_enabled: boolean } }>()).account.push_login_enabled).toBe(false)
+
+  // Starting push login now fails with 403 PUSH_LOGIN_DISABLED
+  const pair = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const pub = base64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)))
+  const blocked = await api('/api/auth/push/start', {
+    email: 'owner@example.com',
+    public_key: pub,
+    kind: 'client',
+    name: 'Blocked Phone',
+    platform: 'web',
+  })
+  expect(blocked.status).toBe(403)
+  expect((await blocked.json<{ error: string }>()).error).toBe('PUSH_LOGIN_DISABLED')
+
+  // Re-enable push login -> push/start works again
+  const onRes = await app.request(issuer + '/api/cp/me', {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + ownerToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ push_login_enabled: true }),
+  }, env)
+  expect(onRes.status).toBe(200)
+  expect((await onRes.json<{ account: { push_login_enabled: boolean } }>()).account.push_login_enabled).toBe(true)
+
+  const okStart = await api('/api/auth/push/start', {
+    email: 'owner@example.com',
+    public_key: pub,
+    kind: 'client',
+    name: 'Allowed Phone',
+    platform: 'web',
+  })
+  expect(okStart.status).toBe(200)
+  // Toggling off again expires the pending push request
+  const offAgain = await app.request(issuer + '/api/cp/me', {
+    method: 'PATCH',
+    headers: { Authorization: 'Bearer ' + ownerToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ push_login_enabled: false }),
+  }, env)
+  expect(offAgain.status).toBe(200)
+  const pending = await db.rows<{ status: string }>(
+    "SELECT status FROM enroll_requests WHERE account_id=? AND status='pending'",
+    account,
+  )
+  expect(pending).toHaveLength(0)
 })

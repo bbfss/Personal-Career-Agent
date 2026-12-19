@@ -165,7 +165,9 @@ describe("merged environments & account page", () => {
     expect(accountSource).toMatch(/import Environments from "\.\/Environments"/);
     expect(environmentsSource).not.toContain("账号下所有设备");
     expect(environmentsSource).not.toContain("AccountEndpointsList");
-    for (const text of ["运行 AI 服务端", "仅远程遥控", "登录方式", "邮箱登录", "第三方应用登录", "其他设备确认登录", "临时局域网配对", "绑定无界面服务器（VPS）"])
+    for (const text of ["运行 AI 服务端", "仅远程遥控", "登录方式", "邮箱登录", "第三方应用登录", "其他设备确认登录", "直连与隧道", "接入 Linux 服务器（VPS）", "push_login_enabled"])
       expect(environmentsSource).toContain(text);
+    expect(environmentsSource).not.toContain("输入服务器设备码");
+    expect(environmentsSource).not.toContain("title=\"局域网访问\"");
   });
 });

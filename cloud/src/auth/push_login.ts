@@ -80,8 +80,8 @@ export function pushLoginRoutes(app: App) {
     const rl = await c.env.EMAIL_IP_LIMIT.limit({ key: 'push-start:' + ip })
     if (!rl.success) fail('RATE_LIMIT', 429)
 
-    const [acct] = await db.rows<{ id: string }>(
-      `SELECT a.id FROM accounts a
+    const [acct] = await db.rows<{ id: string; push_login_enabled?: number }>(
+      `SELECT a.id, a.push_login_enabled FROM accounts a
        WHERE a.contact_email = ?
           OR EXISTS (
             SELECT 1 FROM identities i
@@ -92,6 +92,7 @@ export function pushLoginRoutes(app: App) {
       email,
     )
     if (!acct) fail('NO_TRUSTED_DEVICE', 404)
+    if (acct.push_login_enabled === 0) fail('PUSH_LOGIN_DISABLED', 403)
 
     const { head_seq, head_hash } = await fleetHead(c, acct.id)
     if (head_seq < 0 || !head_hash) fail('NO_TRUSTED_DEVICE', 404)

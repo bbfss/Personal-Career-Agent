@@ -27,9 +27,10 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { platform, useConnections, useConvStore, type Page, type Route } from "../core";
+import { platform, setScope, useConnections, useConvStore, type Page, type Route, type Scope } from "../core";
+import { prefetchChannels } from "../management";
 import { isMacOS } from "../theme";
-import { cx, DeviceScopeSelect, go, href, useMedia } from "../ui";
+import { cx, DeviceScopeSelect, go, guardLeave, href, useMedia } from "../ui";
 
 // ---------------------------------------------------------------- 设置分区与导航结构
 
@@ -415,14 +416,24 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     hintTerms: ["绑定邮箱 / 第三方应用 / 其他设备确认"],
   },
   {
+    id: "push-login-toggle",
+    title: "其他设备确认登录",
+    section: "environments",
+    page: "environments",
+    targetId: "setting-push-login",
+    revealDisclosure: "login-methods",
+    keywords: ["其他设备确认", "推送登录", "远程批准", "push login", "approve", "开关", "toggle", "qitashebei", "queren"],
+    hintTerms: ["允许已登录设备远程批准新设备"],
+  },
+  {
     id: "lan-access",
-    title: "局域网与直连访问",
+    title: "直连与隧道",
     section: "environments",
     page: "environments",
     targetId: "setting-lan-access",
     revealDisclosure: "lan-access",
-    keywords: ["局域网", "lan", "同网络", "临时配对", "二维码", "qr", "访客", "共享", "juyuwang", "peidui"],
-    hintTerms: ["局域网访问与临时配对"],
+    keywords: ["直连", "网络", "tailscale", "反代", "域名", "ssh", "隧道", "direct", "zhilian", "suidao"],
+    hintTerms: ["Tailscale / 自定义直连地址 / SSH 隧道"],
   },
   {
     id: "tailscale-https",
@@ -456,13 +467,13 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
   },
   {
     id: "vps-bind",
-    title: "绑定无界面服务器（VPS）",
+    title: "接入 Linux 服务器（VPS）",
     section: "environments",
     page: "environments",
     targetId: "setting-vps-bind",
     revealDisclosure: "vps-bind",
-    keywords: ["vps", "linux", "云主机", "服务器", "设备码", "一键接入命令", "无界面", "bangding"],
-    hintTerms: ["设备码或一键接入命令"],
+    keywords: ["vps", "linux", "云主机", "服务器", "一键安装", "一键接入命令", "无界面", "install", "join", "bangding"],
+    hintTerms: ["一键安装并登录，后续全 GUI 配置"],
   },
 
   // ---- 状态与诊断 ----
@@ -923,9 +934,20 @@ export function SettingsModal({
 }) {
   const scopeDevice = useConvStore((s) => s.device);
   const connections = useConnections();
-  const onlineCount = connections.filter((c) => c.enabled && c.status.phase === "online").length;
+  const onlineConns = useMemo(
+    () => connections.filter((c) => c.enabled && c.status.phase === "online"),
+    [connections],
+  );
+  const onlineCount = onlineConns.length;
   const activeSection = resolveSettingsSection(route);
   const isNarrow = useMedia("(max-width: 767px)");
+
+  // 打开设置弹窗即在后台静默预热各在线设备的渠道账号与驱动，点开「渠道」时秒出
+  const onlineSig = onlineConns.map((c) => `${c.identityKey}:${c.generation}`).join("|");
+  useEffect(() => {
+    if (onlineConns.length > 0) prefetchChannels(onlineConns, { includeDrivers: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlineSig]);
 
   const modalRef = useRef<HTMLDivElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
@@ -1123,6 +1145,15 @@ export function SettingsModal({
       if (picked) jumpToSearchResult(picked.item);
     }
   };
+
+  const handleScopeChange = useCallback((next: Scope) => {
+    const apply = () => {
+      setScope(next);
+      go(activeSection.page, undefined, next === "all" ? undefined : next);
+    };
+    if (route.id) guardLeave(apply);
+    else apply();
+  }, [activeSection.page, route.id]);
 
   // 子页面详情面包屑（如编辑单个模型/渠道/MCP/插件时）
   const detailHint =
@@ -1427,7 +1458,9 @@ export function SettingsModal({
               </ol>
             </nav>
             <div className="flex shrink-0 items-center gap-1.5">
-              {activeSection.deviceScoped && <DeviceScopeSelect page={activeSection.page} />}
+              {activeSection.deviceScoped && (
+                <DeviceScopeSelect page={activeSection.page} allowAll onScopeChange={handleScopeChange} />
+              )}
               <button
                 type="button"
                 aria-label="关闭设置"
