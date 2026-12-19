@@ -464,3 +464,126 @@ it("queues a 17th concurrent MuxClient fetch until a stream slot opens and times
     vi.useRealTimers();
   }
 });
+
+it("directTunnelCandidates filters mixed content on HTTPS and connectBestTunnel races direct E2EE WSS before relay fallback", async () => {
+  const { clearDirectHintCooldowns, connectBestTunnel, directTunnelCandidates } = await import("../tunnel/transport");
+  const { generateKey, respond, finishServer, json, parse } = await import("../tunnel/crypto");
+  clearDirectHintCooldowns();
+
+  // On HTTPS hosted page, plain HTTP LAN hints are excluded; Tailscale HTTPS and direct HTTPS are kept & ranked
+  expect(
+    directTunnelCandidates(
+      [
+        { kind: "lan", url: "http://192.168.1.8:8787" },
+        { kind: "direct", url: "https://vps.example.com" },
+        { kind: "tailscale", url: "https://mac.tail.ts.net" },
+      ],
+      "https://serviceagent.bbfss.net",
+    ),
+  ).toEqual([
+    { kind: "tailscale", httpUrl: "https://mac.tail.ts.net", wsUrl: "wss://mac.tail.ts.net/api/tunnel" },
+    { kind: "direct", httpUrl: "https://vps.example.com", wsUrl: "wss://vps.example.com/api/tunnel" },
+  ]);
+
+  const peerFp = "cc".repeat(16);
+  const serverId = await generateKey("Ed25519");
+  const clientId = await generateKey("Ed25519");
+  const head = { seq: 0, hash: "0".repeat(64) };
+  let directShouldFail = false;
+
+  class MockDirectWs {
+    readyState = 0;
+    binaryType = "";
+    onopen?: () => void;
+    onmessage?: (ev: { data: unknown }) => void;
+    onerror?: () => void;
+    onclose?: () => void;
+    private state?: Awaited<ReturnType<typeof respond>>;
+    constructor(readonly url: string) {
+      queueMicrotask(() => {
+        if (directShouldFail) {
+          this.readyState = 3;
+          this.onerror?.();
+          this.onclose?.();
+          return;
+        }
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send(raw: string | Uint8Array) {
+      if (typeof raw === "string") {
+        const msg = JSON.parse(raw);
+        if (msg.t === "c1") {
+          void respond(msg, serverId, head).then((st) => {
+            this.state = st;
+            this.onmessage?.({ data: JSON.stringify(st.s1) });
+          });
+        } else if (msg.t === "c2" && this.state) {
+          void finishServer(this.state, msg, async () => {});
+        }
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  vi.stubGlobal("WebSocket", MockDirectWs);
+
+  const relayRoom = Object.assign(new EventTarget(), {
+    connect: async () => {},
+    hasPresence: true,
+    isPeerOnline: () => true,
+    send: vi.fn((kind: number, _to: string, data: Uint8Array) => {
+      if (kind === 1) {
+        const msg = parse(data);
+        if (msg.t === "c1") {
+          void respond(msg, serverId, head).then((st) => {
+            relayRoom.dispatchEvent(new CustomEvent("binary", { detail: { from: peerFp, kind: 1, payload: json(st.s1) } }));
+          });
+        }
+      }
+    }),
+  });
+
+  try {
+    // 1. Direct WSS succeeds -> wins without touching Cloud Relay!
+    const directTr = await connectBestTunnel(
+      relayRoom as unknown as import("../tunnel/room").AccountRoom,
+      peerFp,
+      "acc-1",
+      "dev-1",
+      clientId,
+      head,
+      async () => {},
+      [{ kind: "tailscale", url: "https://mac.tail.ts.net" }],
+      { pageOrigin: "https://serviceagent.bbfss.net", directTimeoutMs: 1000 },
+    );
+    expect(directTr.routeKind).toBe("tailscale");
+    expect(directTr.routeUrl).toBe("https://mac.tail.ts.net");
+    expect(relayRoom.send).not.toHaveBeenCalled();
+    directTr.close();
+
+    // 2. Direct WSS fails -> seamlessly falls back to Cloud AccountRoom Relay!
+    clearDirectHintCooldowns();
+    directShouldFail = true;
+    const fallbackTr = await connectBestTunnel(
+      relayRoom as unknown as import("../tunnel/room").AccountRoom,
+      peerFp,
+      "acc-1",
+      "dev-1",
+      clientId,
+      head,
+      async () => {},
+      [{ kind: "direct", url: "https://vps.example.com" }],
+      { pageOrigin: "https://serviceagent.bbfss.net", directTimeoutMs: 1000 },
+    );
+    expect(fallbackTr.routeKind).toBe("connect");
+    expect(relayRoom.send).toHaveBeenCalled();
+    fallbackTr.close();
+  } finally {
+    clearDirectHintCooldowns();
+    vi.unstubAllGlobals();
+  }
+});

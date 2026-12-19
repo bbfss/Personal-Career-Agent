@@ -432,3 +432,53 @@ def test_session_for_key_updates_and_heals_hex_fingerprint_labels(tmp_path):
     assert dev.session_for_key(pub, "生产 VPS", "operate") == sid
     assert dev.sessions()[0]["client_label"] == "生产 VPS"
 
+
+def test_direct_urls_tailscale_discovery_and_network_endpoints(clients, monkeypatch, tmp_path):
+    local, remote = clients
+    assert access.normalize_direct_url("agent.example.com/") == "https://agent.example.com"
+    assert access.normalize_direct_url("http://10.8.0.5:8787/") == "http://10.8.0.5:8787"
+    for bad in ("http://127.0.0.1:8787", "https://localhost:8787", "http://[::1]:8787", "ftp://a.example", "https://u:p@a.example", "https://a.example?x=1"):
+        with pytest.raises(ValueError):
+            access.normalize_direct_url(bad)
+
+    # Tailscale Serve status parsing (default 443 and custom serve port)
+    serve_443 = json.dumps({"Web": {"mac.tail123.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8787"}}}}})
+    assert access._parse_tailscale_serve_url(serve_443, 8787, "mac.tail123.ts.net") == "https://mac.tail123.ts.net"
+    serve_8443 = json.dumps({"Web": {"mac.tail123.ts.net:8443": {"Handlers": {"/": {"Proxy": "8787"}}}}})
+    assert access._parse_tailscale_serve_url(serve_8443, 8787, "mac.tail123.ts.net") == "https://mac.tail123.ts.net:8443"
+    assert access._parse_tailscale_serve_url(serve_443, 9999, "mac.tail123.ts.net") is None
+
+    # Mock Tailscale + LAN IPs and verify build_network_state produces ordered lan/tailscale/direct route_hints
+    monkeypatch.setattr(access, "_host_ipv4_addresses", lambda: ["192.168.1.25", "100.88.12.7"])
+    monkeypatch.setattr(
+        access,
+        "detect_tailscale",
+        lambda _port=8787: {
+            "installed": True,
+            "running": True,
+            "magic_dns": "mac.tail123.ts.net",
+            "ips": ["100.88.12.7"],
+            "https_enabled": True,
+            "serve_active": True,
+            "serve_url": "https://mac.tail123.ts.net",
+        },
+    )
+    monkeypatch.setenv("PCA_BIND_HOST", "0.0.0.0")
+    res = local.put("/api/env/network", json={"lan": True, "direct_urls": ["https://agent.example.com/"]})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["lan"] is True and body["listening"] is True
+    assert body["direct_urls"] == ["https://agent.example.com"]
+    assert body["tailscale"]["serve_url"] == "https://mac.tail123.ts.net"
+    ep_pairs = [(e["kind"], e["url"]) for e in body["endpoints"]]
+    assert ("lan", "http://192.168.1.25:8787") in ep_pairs
+    assert ("tailscale", "https://mac.tail123.ts.net") in ep_pairs
+    assert ("tailscale", "http://100.88.12.7:8787") in ep_pairs
+    assert ("direct", "https://agent.example.com") in ep_pairs
+
+    # Partial update preserves existing lan flag; invalid direct_urls returns 400
+    assert local.put("/api/env/network", json={"direct_urls": ["http://127.0.0.1:8787"]}).status_code == 400
+    assert local.put("/api/env/network", json={"direct_urls": []}).json()["lan"] is True
+    assert remote.put("/api/env/network", json={"lan": False}).status_code == 401
+
+

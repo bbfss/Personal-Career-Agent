@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  addDevice, consumeLegacyActiveDevice, consumePairingHash, forgetDevice, formatHref, getConnections, getConn, getConvState, getHostConn,
-  inferRoute, installMock, isMuted, muteConversation, normalizeDeviceKey, parseHash, platform, resetDevicesForTest,
+  addDevice, addDeviceRoute, consumeLegacyActiveDevice, consumePairingHash, forgetDevice, formatHref, getConnections, getConn, getConvState, getHostConn, hostedPairingLink,
+  inferRoute, installMock, isMuted, muteConversation, normalizeDeviceKey, parseHash, parsePairing, platform, removeDeviceRoute, reorderDeviceRoutes, resetDevicesForTest,
   retryDevice, routesOf, setDeviceEnabled, setPlatform, setQuery, startAttention, startDevices, watchDevices,
   type Platform, type SavedDevice, type StreamHandlers,
 } from "../index";
@@ -417,5 +417,85 @@ describe("scoped data", () => {
       if (desc) Object.defineProperty(URLSearchParams.prototype, "size", desc);
       else delete (URLSearchParams.prototype as unknown as Record<string, unknown>).size;
     }
+  });
+  it("supports hosted pairing URLs, multi-route add/reorder/remove, and periodic failback to faster routes", async () => {
+    expect(hostedPairingLink("http://192.168.1.2:8787", "ABCDE-12345")).toBeNull();
+    const hosted = hostedPairingLink("https://mac.tail.ts.net/", "ABCDE-12345");
+    expect(hosted).toBe("https://serviceagent.bbfss.net/?pair_host=https%3A%2F%2Fmac.tail.ts.net#pair=ABCDE-12345");
+    expect(parsePairing(hosted!)).toEqual({ url: "https://mac.tail.ts.net", code: "ABCDE-12345" });
+
+    // Route speed ranking without explicit priority: loopback < lan < tailscale < direct < ssh < connect
+    expect(
+      routesOf(
+        saved("b", {
+          url: "https://b.example",
+          routes: [
+            { kind: "connect", url: "/api/peers/b" },
+            { kind: "direct", url: "https://b.example" },
+            { kind: "tailscale", url: "https://b.ts.net" },
+            { kind: "lan", url: "http://192.168.1.20:8787" },
+          ],
+        }),
+      ).map((r) => r.kind),
+    ).toEqual(["lan", "tailscale", "direct", "connect"]);
+
+    // Add a second route, verify device_id mismatch rejection, reorder, remove, and failback
+    let lanOnline = false;
+    transport.mockImplementation((url, init) => {
+      if (url.startsWith("http://192.168.1.20:8787/")) {
+        if (!lanOnline) return Promise.reject(new TypeError("offline"));
+        if (url.endsWith("/api/env/info")) return Promise.resolve(json(info("b")));
+        if (url.endsWith("/api/auth/session")) return Promise.resolve(json({ session_id: "s", scopes: ["read", "operate"] }));
+        if (url.endsWith("/api/auth/ticket")) return Promise.resolve(json({ ticket: "lan-t" }));
+        if (url.endsWith("/api/auth/media")) return Promise.resolve(json({ media: "m", expires_at: Date.now() / 1000 + 3600 }));
+        return Promise.resolve(json([]));
+      }
+      if (url.startsWith("https://b.example/")) {
+        if (url.endsWith("/api/env/info")) return Promise.resolve(json(info("b")));
+        if (url.endsWith("/api/auth/session")) return Promise.resolve(json({ session_id: "s", scopes: ["read", "operate"] }));
+        if (url.endsWith("/api/auth/ticket")) return Promise.resolve(json({ ticket: "direct-t" }));
+        if (url.endsWith("/api/auth/media")) return Promise.resolve(json({ media: "m", expires_at: Date.now() / 1000 + 3600 }));
+        return Promise.resolve(json([]));
+      }
+      if (url.startsWith("https://wrong-host/")) {
+        if (url.endsWith("/api/env/info")) return Promise.resolve(json(info("other-dev")));
+      }
+      return normal(url, init);
+    });
+    await boot(saved("b", { url: "https://b.example" }));
+    expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "direct", activeUrl: "https://b.example" });
+    await expect(addDeviceRoute("b", "https://wrong-host")).rejects.toThrow(/另一台设备/);
+
+    lanOnline = true;
+    await addDeviceRoute("b", "http://192.168.1.20:8787");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "lan", activeUrl: "http://192.168.1.20:8787" });
+
+    // Reorder to prefer https://b.example first, then back to LAN first
+    reorderDeviceRoutes("b", ["https://b.example", "http://192.168.1.20:8787"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "direct", activeUrl: "https://b.example" });
+    reorderDeviceRoutes("b", ["http://192.168.1.20:8787", "https://b.example"]);
+    lanOnline = false;
+    await retryDevice("b");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "direct", activeUrl: "https://b.example" });
+
+    // LAN recovers -> periodic watch probe after 60s automatically fails back to LAN!
+    const stopWatch = watchDevices(61_000);
+    try {
+      lanOnline = true;
+      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "lan", activeUrl: "http://192.168.1.20:8787" });
+    } finally {
+      stopWatch();
+    }
+
+    // Remove LAN route -> falls back to remaining https://b.example; removing sole remaining route refuses
+    removeDeviceRoute("b", "http://192.168.1.20:8787");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getConn("b")?.status).toMatchObject({ phase: "online", routeKind: "direct", activeUrl: "https://b.example" });
+    expect(() => removeDeviceRoute("b", "https://b.example")).toThrow(/唯一线路/);
   });
 });

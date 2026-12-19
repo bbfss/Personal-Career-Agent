@@ -14,10 +14,12 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import time
+import uuid
 from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
@@ -34,11 +36,15 @@ from starlette.websockets import WebSocketDisconnect
 from . import p3_types as p
 from .access import (
     DeviceAccess,
+    Pairing,
+    build_network_state,
     detect_platform,
     direct_loopback,
     is_raw_fingerprint,
     lan_addresses,
+    normalize_direct_url,
     sanitize_device_name,
+    set_tailscale_serve,
     tunnel_forbidden,
 )
 from .fleet import (
@@ -172,8 +178,20 @@ def fingerprint(pub):
 
 
 class Link:
-    def __init__(self, channel, transmit, dispatch_request=None, shutdown=None, on_error=None):
+    def __init__(
+        self,
+        channel,
+        transmit,
+        dispatch_request=None,
+        shutdown=None,
+        on_error=None,
+        *,
+        route_kind: str = "connect",
+        route_url: str = "",
+    ):
         self.channel, self.shutdown, self.on_error = channel, shutdown, on_error
+        self.route_kind = route_kind
+        self.route_url = route_url
 
         async def send(raw):
             try:
@@ -205,9 +223,256 @@ class Link:
                 await shutdown()
 
 
+_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\-\[\]]+$")
+
+
+def _pick_free_loopback_port() -> int:
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def validate_ssh_tunnel_params(
+    *,
+    target: str,
+    remote_port: int = 8787,
+    local_port: int = 0,
+    ssh_port: int = 22,
+    identity_file: str | None = None,
+) -> dict:
+    clean_target = str(target or "").strip()
+    if (
+        not clean_target
+        or len(clean_target) > 255
+        or clean_target.startswith("-")
+        or not _SSH_TARGET_RE.fullmatch(clean_target)
+    ):
+        raise ValueError("SSH 目标格式无效（示例：user@host）")
+    if type(remote_port) is not int or not (1 <= remote_port <= 65535):
+        raise ValueError("远端端口无效（1-65535）")
+    if type(ssh_port) is not int or not (1 <= ssh_port <= 65535):
+        raise ValueError("SSH 端口无效（1-65535）")
+    if type(local_port) is not int or not (local_port == 0 or 1024 <= local_port <= 65535):
+        raise ValueError("本地转发端口无效（0 为自动分配，或 1024-65535）")
+    clean_id: str | None = None
+    if identity_file is not None and str(identity_file).strip():
+        raw_id = str(identity_file).strip()
+        if raw_id.startswith("-") or any(ch in raw_id for ch in ("\x00", "\n", "\r")):
+            raise ValueError("SSH 私钥路径无效")
+        p_id = Path(os.path.expanduser(raw_id)).resolve()
+        if not p_id.is_file():
+            raise ValueError("指定的 SSH 私钥文件不存在")
+        clean_id = str(p_id)
+    return {
+        "target": clean_target,
+        "remote_port": remote_port,
+        "local_port": local_port,
+        "ssh_port": ssh_port,
+        "identity_file": clean_id,
+    }
+
+
+def build_ssh_forward_argv(
+    *,
+    ssh_bin: str,
+    target: str,
+    local_port: int,
+    remote_port: int = 8787,
+    ssh_port: int = 22,
+    identity_file: str | None = None,
+) -> list[str]:
+    argv = [
+        ssh_bin,
+        "-N",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+    ]
+    if ssh_port != 22:
+        argv.extend(["-p", str(ssh_port)])
+    if identity_file:
+        argv.extend(["-i", identity_file])
+    argv.extend(["--", target])
+    return argv
+
+
+class SshTunnelManager:
+    """本机托管的 SSH 本地端口转发（-N -L 127.0.0.1:<local>:127.0.0.1:<remote>），仅允许本机回环管理。"""
+
+    def __init__(self, state_path: Path):
+        self.state_path = state_path
+        self._tunnels: dict[str, dict] = {}
+        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._lock = asyncio.Lock()
+
+    def list(self) -> list[dict]:
+        out: list[dict] = []
+        for tid, meta in list(self._tunnels.items()):
+            proc = self._procs.get(tid)
+            running = proc is not None and proc.returncode is None
+            out.append(
+                {
+                    "id": tid,
+                    "target": meta["target"],
+                    "ssh_port": meta["ssh_port"],
+                    "remote_port": meta["remote_port"],
+                    "local_port": meta["local_port"],
+                    "local_url": f"http://127.0.0.1:{meta['local_port']}",
+                    "label": meta.get("label") or f"SSH {meta['target']}",
+                    "device_id": meta.get("device_id"),
+                    "device_name": meta.get("device_name"),
+                    "status": "running" if running else "stopped",
+                    "error": meta.get("error"),
+                }
+            )
+        return out
+
+    async def start(
+        self,
+        *,
+        target: str,
+        remote_port: int = 8787,
+        local_port: int = 0,
+        ssh_port: int = 22,
+        identity_file: str | None = None,
+        label: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> dict:
+        ssh_bin = shutil.which("ssh.exe" if platform.system() == "Windows" else "ssh")
+        if not ssh_bin:
+            raise HTTPException(400, "本机未找到 ssh 命令，请先安装 OpenSSH 客户端")
+        try:
+            params = validate_ssh_tunnel_params(
+                target=target,
+                remote_port=remote_port,
+                local_port=local_port,
+                ssh_port=ssh_port,
+                identity_file=identity_file,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        async with self._lock:
+            # 复用已运行的同目标隧道
+            for tid, meta in self._tunnels.items():
+                proc = self._procs.get(tid)
+                if (
+                    proc is not None
+                    and proc.returncode is None
+                    and meta["target"] == params["target"]
+                    and meta["remote_port"] == params["remote_port"]
+                    and meta["ssh_port"] == params["ssh_port"]
+                ):
+                    return next(item for item in self.list() if item["id"] == tid)
+
+            chosen_port = params["local_port"] or _pick_free_loopback_port()
+            argv = build_ssh_forward_argv(
+                ssh_bin=ssh_bin,
+                target=params["target"],
+                local_port=chosen_port,
+                remote_port=params["remote_port"],
+                ssh_port=params["ssh_port"],
+                identity_file=params["identity_file"],
+            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except OSError as exc:
+                raise HTTPException(500, f"启动 SSH 隧道失败：{exc}") from exc
+
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    break
+                try:
+                    _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", chosen_port), timeout=0.5)
+                    writer.close()
+                    with suppress(Exception):
+                        await writer.wait_closed()
+                    ready = True
+                    break
+                except OSError:
+                    await asyncio.sleep(0.15)
+
+            if not ready:
+                err_text = ""
+                if proc.returncode is None:
+                    proc.terminate()
+                    with suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                if proc.stderr is not None:
+                    with suppress(Exception):
+                        raw_err = await asyncio.wait_for(proc.stderr.read(4096), timeout=1.0)
+                        err_text = raw_err.decode("utf-8", errors="replace").strip()
+                raise HTTPException(
+                    502,
+                    f"SSH 隧道建立失败：{err_text or '连接超时（请确认已配置免密登录或 ControlMaster）'}",
+                )
+
+            local_url = f"http://127.0.0.1:{chosen_port}"
+            dev_id = None
+            dev_name = None
+            if http_client is not None:
+                with suppress(Exception):
+                    probe = await http_client.get(local_url + "/api/env/info", timeout=2.5)
+                    if probe.status_code == 200:
+                        info = probe.json()
+                        if isinstance(info, dict) and info.get("device_id"):
+                            dev_id = str(info["device_id"])
+                            dev_name = sanitize_device_name(info.get("name")) or None
+
+            tid = str(uuid.uuid4())[:12]
+            self._procs[tid] = proc
+            self._tunnels[tid] = {
+                "target": params["target"],
+                "ssh_port": params["ssh_port"],
+                "remote_port": params["remote_port"],
+                "local_port": chosen_port,
+                "label": sanitize_device_name(label) or dev_name or f"SSH {params['target']}",
+                "device_id": dev_id,
+                "device_name": dev_name,
+                "error": None,
+            }
+            return next(item for item in self.list() if item["id"] == tid)
+
+    async def stop(self, tunnel_id: str) -> bool:
+        async with self._lock:
+            meta = self._tunnels.pop(tunnel_id, None)
+            proc = self._procs.pop(tunnel_id, None)
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+        return meta is not None
+
+    async def stop_all(self) -> None:
+        for tid in list(self._tunnels.keys()):
+            await self.stop(tid)
+
+
 class Connector:
     ROOM_PACE_BURST = 180.0
     ROOM_PACE_RATE = 100.0
+    DIRECT_UPGRADE_INTERVAL = 60.0
 
     def __init__(self, app, state):
         self.app, self.state = app, state
@@ -232,6 +497,9 @@ class Connector:
         self.links = {}
         self.hints = {}
         self._bad_hints = {}
+        self._last_upgrade_at = {}
+        self._upgrading = set()
+        self.ssh_tunnels = SshTunnelManager(self.access.path.parent / "ssh_tunnels.json")
         self.pending = {}
         self.waiters = {}
         self.locks = {}
@@ -565,15 +833,23 @@ class Connector:
         self.start()
         return request
 
+    def schedule_register(self):
+        if not self.cloud.get("access_token") or not self.cloud.get("account_id"):
+            return
+        try:
+            self.loop.call_soon_threadsafe(lambda: self.background(self.register()))
+        except RuntimeError:
+            pass
+
     async def register(self):
         ts = int(time.time())
         msg = f"{self.cloud['account_id']}:{self.access.device_id}:{ts}".encode()
         hints = []
-        if not self.remote_only and os.environ.get("PCA_BIND_HOST", "127.0.0.1") not in {"127.0.0.1", "::1", "localhost"}:
-            hints = [
-                {"kind": "lan", "url": f"http://{ip}:{os.environ.get('PORT', '8787')}"}
-                for ip in lan_addresses()
-            ]
+        if not self.remote_only:
+            host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+            listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+            port = int(os.environ.get("PORT", "8787"))
+            hints = build_network_state(self.access.path.parent, port, listening=listening)["route_hints"]
         await self.api(
             "PUT",
             "/api/cp/devices/" + self.access.device_id,
@@ -693,6 +969,7 @@ class Connector:
             self.worker.cancel()
             await asyncio.gather(self.worker, return_exceptions=True)
             self.worker = None
+        await self.ssh_tunnels.stop_all()
         for link in list(self.links.values()):
             await link.close()
         self.links.clear()
@@ -1008,25 +1285,35 @@ class Connector:
             if target is not None:
                 await target.mux.feed(target.channel.decrypt(data))
 
-    async def _connect_direct_hints(self, device, pub, hints):
+    _HINT_RANK = {"lan": 0, "tailscale": 1, "ts": 1, "direct": 2}
+
+    def _normalized_direct_hints(self, hints):
         now = time.monotonic()
-        urls = []
+        candidates = []
         seen = set()
         for hint in hints:
-            if hint.get("kind") not in ("lan", "tailscale", "ts"):
+            raw_kind = hint.get("kind")
+            if raw_kind not in self._HINT_RANK:
                 continue
-            parts = urlsplit(hint["url"])
+            parts = urlsplit(str(hint.get("url") or ""))
             if parts.scheme not in ("http", "https", "ws", "wss") or not parts.netloc:
                 continue
-            url = ("wss" if parts.scheme in ("https", "wss") else "ws") + "://" + parts.netloc + "/api/tunnel"
+            kind = "tailscale" if raw_kind == "ts" else raw_kind
+            base_path = parts.path.rstrip("/")
+            url = ("wss" if parts.scheme in ("https", "wss") else "ws") + "://" + parts.netloc + base_path + "/api/tunnel"
             if url in seen or (now - self._bad_hints.get(url, 0.0)) < 60.0:
                 continue
             seen.add(url)
-            urls.append(url)
-        if not urls:
+            candidates.append((self._HINT_RANK[raw_kind], kind, url))
+        candidates.sort(key=lambda item: item[0])
+        return [(kind, url) for _, kind, url in candidates]
+
+    async def _connect_direct_hints(self, device, pub, hints):
+        candidates = self._normalized_direct_hints(hints)
+        if not candidates:
             return None
 
-        async def try_one(url):
+        async def try_one(kind, url):
             sock = None
             try:
                 sock = await websockets.connect(url, open_timeout=1.5)
@@ -1036,7 +1323,7 @@ class Connector:
                     hs, "receive_s1", json.loads(await asyncio.wait_for(sock.recv(), 2.5))
                 )
                 await sock.send(json.dumps(c2))
-                return url, sock, channel
+                return kind, url, sock, channel
             except asyncio.CancelledError:
                 if sock:
                     with suppress(Exception):
@@ -1049,7 +1336,7 @@ class Connector:
                 self._bad_hints[url] = time.monotonic()
                 raise
 
-        tasks = [asyncio.create_task(try_one(u)) for u in urls]
+        tasks = [asyncio.create_task(try_one(k, u)) for k, u in candidates]
         winner = None
         try:
             for done in asyncio.as_completed(tasks):
@@ -1064,32 +1351,72 @@ class Connector:
                     t.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for res in results:
-                if isinstance(res, tuple) and (winner is None or res[1] is not winner[1]):
+                if isinstance(res, tuple) and (winner is None or res[2] is not winner[2]):
                     with suppress(Exception):
-                        await res[1].close()
+                        await res[2].close()
         if winner is None:
             return None
-        url, sock, channel = winner
+        kind, url, sock, channel = winner
         self._bad_hints.pop(url, None)
-        link = Link(channel, sock.send, shutdown=sock.close, on_error=self._drop_link)
+        link = Link(
+            channel,
+            sock.send,
+            shutdown=sock.close,
+            on_error=self._drop_link,
+            route_kind=kind,
+            route_url=url,
+        )
+        prev = self.links.get((pub, "direct-out"))
         self.links[pub, "direct-out"] = link
+        if prev is not None and prev is not link:
+            self.background(prev.close())
         self.background(self.read_direct(sock, link))
         return link
+
+    def _schedule_direct_upgrade(self, device, pub, hints):
+        if pub in self._upgrading:
+            return
+        now = time.monotonic()
+        if (now - self._last_upgrade_at.get(pub, 0.0)) < self.DIRECT_UPGRADE_INTERVAL:
+            return
+        if not self._normalized_direct_hints(hints):
+            return
+        self._last_upgrade_at[pub] = now
+        self._upgrading.add(pub)
+
+        async def _probe():
+            try:
+                await self._connect_direct_hints(device, pub, hints)
+            except Exception:
+                pass
+            finally:
+                self._upgrading.discard(pub)
+
+        self.background(_probe())
+
+    def active_peer_route(self, pub: str) -> dict | None:
+        for route in ("direct-out", "room-out"):
+            link = self.links.get((pub, route))
+            if link and not link.channel.closed and not link.mux.closed:
+                return {"kind": link.route_kind, "url": link.route_url}
+        return None
 
     async def peer(self, device):
         pub = self.fleet.device_public_key(device)
         if not pub or not self.fleet.member_scope_for_device(self.access.public_key, device):
             raise HTTPException(403, "Unknown or unauthorized fleet device")
         async with self.locks.setdefault(pub, asyncio.Lock()):
+            fp = fingerprint(pub)
+            hints = self.presence.get(fp, {}).get("route_hints") or self.hints.get(pub, [])
             for route in ("direct-out", "room-out"):
                 link = self.links.get((pub, route))
                 if link:
                     if not link.channel.closed and not link.mux.closed:
+                        if route == "room-out" and hints:
+                            self._schedule_direct_upgrade(device, pub, hints)
                         return link
                     self.links.pop((pub, route), None)
                     self.background(link.close())
-            fp = fingerprint(pub)
-            hints = self.presence.get(fp, {}).get("route_hints") or self.hints.get(pub, [])
             if hints:
                 direct_link = await self._connect_direct_hints(device, pub, hints)
                 if direct_link is not None:
@@ -1103,7 +1430,13 @@ class Connector:
                 _, (c2, channel) = await self.finish_handshake(
                     hs, "receive_s1", await asyncio.wait_for(future, 8)
                 )
-                link = Link(channel, partial(self.envelope, fp, 2), on_error=self._drop_link)
+                link = Link(
+                    channel,
+                    partial(self.envelope, fp, 2),
+                    on_error=self._drop_link,
+                    route_kind="connect",
+                    route_url="room",
+                )
                 self.links[pub, "room-out"] = link
                 await self.envelope(fp, 1, p.jcs_bytes(c2))
                 return link
@@ -1248,7 +1581,9 @@ async def proxy(request: Request, device: str, path: str):
             await finish()
 
     response = StreamingResponse(body(), status_code=meta["status"])
-    response.raw_headers = [(k, v) for k, v in headers(meta["headers"]) if k != b"set-cookie"]
+    response.raw_headers = [
+        (k, v) for k, v in headers(meta["headers"]) if k not in {b"set-cookie", b"x-pca-route-kind"}
+    ] + [(b"x-pca-route-kind", link.route_kind.encode("ascii"))]
     return response
 
 
@@ -1394,6 +1729,7 @@ async def directory(request: Request):
         row.update(
             online=online,
             member=c.fleet.device_public_key(row["device_id"]) == row["public_key"],
+            active_route=c.active_peer_route(row["public_key"]),
         )
         if presence:
             row["route_hints"] = presence.get("route_hints", row["route_hints"])
@@ -1504,6 +1840,34 @@ def local_connector(request):
     if not direct_loopback(request):
         raise HTTPException(403, "Local management route")
     return connector(request)
+
+
+@router.get("/api/ssh-tunnels")
+async def list_ssh_tunnels(request: Request):
+    c = local_connector(request)
+    return {"tunnels": c.ssh_tunnels.list()}
+
+
+@router.post("/api/ssh-tunnels")
+async def create_ssh_tunnel(request: Request, body: dict):
+    c = local_connector(request)
+    tunnel = await c.ssh_tunnels.start(
+        target=body.get("target", ""),
+        remote_port=body.get("remote_port", 8787),
+        local_port=body.get("local_port", 0),
+        ssh_port=body.get("ssh_port", 22),
+        identity_file=body.get("identity_file"),
+        label=body.get("label"),
+        http_client=c.http,
+    )
+    return tunnel
+
+
+@router.delete("/api/ssh-tunnels/{tunnel_id}", status_code=204)
+async def delete_ssh_tunnel(request: Request, tunnel_id: str):
+    c = local_connector(request)
+    if not await c.ssh_tunnels.stop(tunnel_id):
+        raise HTTPException(404, "SSH 隧道不存在")
 
 
 @router.post("/api/fleet/policy")
@@ -1791,6 +2155,42 @@ async def cli(c, args):
         c.cp = args.control_plane.rstrip("/")
     if args.action == "status":
         return status(c)
+    if args.action == "pair":
+        port = int(os.environ.get("PORT", "8787"))
+        if args.tailscale:
+            set_tailscale_serve(True, port)
+        host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+        listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+        net = build_network_state(c.access.path.parent, port, listening=listening)
+        if args.url:
+            base_url = normalize_direct_url(args.url)
+        elif args.tailscale and net["tailscale"].get("serve_url"):
+            base_url = net["tailscale"]["serve_url"]
+        elif net["endpoints"]:
+            base_url = net["endpoints"][0]["url"]
+        elif net["addresses"]:
+            base_url = net["addresses"][0]
+        else:
+            base_url = f"http://127.0.0.1:{port}"
+        created = c.access.create_pairing(
+            Pairing(scopes=[args.scopes], expires_in_seconds=args.ttl)
+        )
+        direct_link = f"{base_url.rstrip('/')}/#pair={quote(created['code'], safe='')}"
+        hosted_link = (
+            f"{c.cp.rstrip('/')}/?pair_host={quote(base_url.rstrip('/'), safe='')}#pair={quote(created['code'], safe='')}"
+            if base_url.startswith("https://")
+            else None
+        )
+        print_qr(hosted_link or direct_link)
+        return {
+            "url": base_url,
+            "code": created["code"],
+            "scopes": created["scopes"],
+            "expires_at": created["expires_at"],
+            "pairing_url": direct_link,
+            "hosted_pairing_url": hosted_link,
+            "endpoints": net["endpoints"],
+        }
     if args.action == "approve":
         if args.request_id not in c.cloud.get("challenges", {}):
             await challenge(c, args.request_id)
@@ -1954,7 +2354,7 @@ async def cli(c, args):
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ("login", "join", "approve", "status"):
+    for action in ("login", "join", "approve", "status", "pair"):
         cmd = sub.add_parser(action)
         cmd.add_argument("--control-plane")
         if action == "join":
@@ -1963,6 +2363,11 @@ def main():
             cmd.add_argument("request_id")
             cmd.add_argument("--code", required=True)
             cmd.add_argument("--scopes", choices=["read", "operate"], default="operate")
+        elif action == "pair":
+            cmd.add_argument("--url", help="Explicit direct/public URL to embed in the pairing link")
+            cmd.add_argument("--tailscale", action="store_true", help="Enable/use Tailscale Serve HTTPS endpoint")
+            cmd.add_argument("--scopes", choices=["read", "operate"], default="operate")
+            cmd.add_argument("--ttl", type=int, default=None, help="Optional temporary session TTL in seconds")
     args = parser.parse_args()
 
     async def run():

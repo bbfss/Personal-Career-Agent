@@ -18,7 +18,8 @@ export const sameRef = (a?: Ref | null, b?: Ref | null) => !!a && !!b && a.devic
 export type DevicePlatform = "mac" | "windows" | "linux" | (string & {});
 export type DeviceScope = "read" | "operate";
 export type RouteKind = "loopback" | "lan" | "direct" | "tailscale" | "ssh" | "connect";
-export interface DeviceRoute { kind: RouteKind; url: string; label?: string; priority?: number }
+export interface DeviceRoute { kind: RouteKind; url: string; label?: string; priority?: number; learned?: boolean }
+const ROUTE_RANK: Record<RouteKind, number> = { loopback: 0, lan: 1, tailscale: 2, direct: 3, ssh: 4, connect: 5 };
 export interface EnvInfo {
   device_id: string;
   name: string;
@@ -75,7 +76,7 @@ function write(key: string, value: unknown) {
   }
 }
 
-async function call<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000, transport?: DeviceTransport): Promise<T> {
+async function callRaw<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000, transport?: DeviceTransport): Promise<{ data: T; headers: Headers }> {
   const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = setTimeout(() => ctl?.abort(), timeoutMs);
   try {
@@ -92,13 +93,16 @@ async function call<T>(base: string, path: string, init: RequestInit = {}, timeo
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new DeviceError(res.status, (data && typeof data.detail === "string" && data.detail) || `${res.status}`);
-    return data as T;
+    return { data: data as T, headers: res.headers };
   } catch (e) {
     if (e instanceof DeviceError) throw e;
     throw new DeviceError(0, (e as Error)?.name === "AbortError" ? "连接超时" : "无法连接");
   } finally {
     clearTimeout(timer);
   }
+}
+async function call<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000, transport?: DeviceTransport): Promise<T> {
+  return (await callRaw<T>(base, path, init, timeoutMs, transport)).data;
 }
 export class DeviceError extends Error {
   constructor(public status: number, message: string) {
@@ -115,7 +119,14 @@ export function envInfo(base: string): Promise<EnvInfo> {
 /** 配对链接：设备地址 + #pair=配对码。配对码放在 # 之后，不会随请求发给任何服务器 */
 export const pairingLink = (base: string, code: string) => `${norm(base)}/#pair=${encodeURIComponent(code)}`;
 
-/** 解析粘贴内容：完整配对链接，或「地址」+ 单独的配对码 */
+/** 云端网页直连配对链接（仅支持 HTTPS 端点，配对码放在 # 后不会发往托管源站） */
+export function hostedPairingLink(hostBase: string, code: string, controlUrl = "https://serviceagent.bbfss.net"): string | null {
+  const cleanHost = norm(hostBase);
+  if (!cleanHost.startsWith("https://")) return null;
+  return `${norm(controlUrl)}/?pair_host=${encodeURIComponent(cleanHost)}#pair=${encodeURIComponent(code)}`;
+}
+
+/** 解析粘贴内容：完整配对链接、云端托管配对链接（?pair_host=...#pair=...），或「地址」+ 单独的配对码 */
 export function parsePairing(address: string, code = ""): { url: string; code: string } | null {
   const raw = address.trim();
   if (!raw) return null;
@@ -124,6 +135,11 @@ export function parsePairing(address: string, code = ""): { url: string; code: s
     const u = new URL(withScheme);
     const fromHash = new URLSearchParams(u.hash.replace(/^#\/?/, "")).get("pair") ?? "";
     const c = (code.trim() || fromHash).toUpperCase();
+    const pairHost = u.searchParams.get("pair_host")?.trim();
+    if (pairHost) {
+      const target = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(pairHost) ? pairHost : `https://${pairHost}`);
+      return c ? { url: target.origin, code: c } : null;
+    }
     return c ? { url: u.origin, code: c } : null;
   } catch {
     return null;
@@ -163,10 +179,13 @@ export function inferRoute(url: string): DeviceRoute {
   return { kind, url: base };
 }
 export function routesOf(d: SavedDevice): DeviceRoute[] {
+  const explicit = (d.routes ?? []).map(r => ({ ...r, url: norm(r.url) }));
+  const fallbackUrl = norm(d.url);
+  const all = explicit.some(r => r.url === fallbackUrl) ? explicit : [...explicit, inferRoute(fallbackUrl)];
   const seen = new Set<string>();
-  return [...(d.routes ?? []), inferRoute(d.url)]
-    .sort((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
-    .map(r => ({ ...r, url: norm(r.url) }))
+  const routeWeight = (r: DeviceRoute) => (r.priority !== undefined ? r.priority : 1000 + (ROUTE_RANK[r.kind] ?? 9));
+  return all
+    .sort((a, b) => routeWeight(a) - routeWeight(b))
     .filter(r => !(platform().origin?.startsWith("https:") && r.url.startsWith("http:") && inferRoute(r.url).kind !== "loopback"))
     .filter(r => { if (seen.has(r.url)) return false; seen.add(r.url); return true; });
 }
@@ -260,7 +279,7 @@ function mergedDevices(): SavedDevice[] {
         ? "pca://" + encodeURIComponent(d.device_id)
         : localBase() + "/api/peers/" + encodeURIComponent(d.device_id),
     };
-    const hints = d.route_hints.filter((h) => {
+    const hints: DeviceRoute[] = d.route_hints.filter((h) => {
       try {
         const url = new URL(h.url);
         return (
@@ -271,7 +290,8 @@ function mergedDevices(): SavedDevice[] {
       } catch {
         return false;
       }
-    });
+    }).map((h) => ({ kind: h.kind, url: h.url, learned: true }));
+    const manualRoutes = manual ? routesOf(manual) : [];
     merged.set(d.device_id, {
       id: d.device_id,
       name: d.name,
@@ -279,9 +299,9 @@ function mergedDevices(): SavedDevice[] {
       enabled: true,
       addedAt: 0,
       token: "",
-      url: route.url,
+      url: manual?.url || route.url,
       ...manual,
-      routes: [route, ...(manual ? routesOf(manual) : []), ...hints],
+      routes: [...manualRoutes, route, ...hints],
     });
   }
   return [...merged.values()];
@@ -420,6 +440,8 @@ class Connection implements DeviceConn {
   private ticket?: { media: string; expires_at: number };
   private route?: DeviceRoute;
   private directoryName?: string;
+  private lastFailbackAt = 0;
+  private badDirectRouteUntil = new Map<string, number>();
   scopes: DeviceScope[];
   constructor(readonly key: DeviceKey, private saved?: SavedDevice) {
     this.scopes = this.storedScopes() ?? (this.isLocal && !this.token ? defaultScopes : []);
@@ -579,15 +601,22 @@ class Connection implements DeviceConn {
       throw error;
     }
   }
-  private async selectRoute(gen: number) {
-    let sawMismatch = false, sawReachable = false, legacyLoopback = false;
+  resetFailbackCooldown() {
+    this.lastFailbackAt = 0;
+    this.badDirectRouteUntil.clear();
+  }
+  private usableSavedRoutes(): DeviceRoute[] {
     const routes = this.saved ? routesOf(this.saved) : [inferRoute(localBase())];
     const fromDirectory = directory.some(d => d.device_id === this.key);
     const manual = fromDirectory ? list().find(d => d.id === this.key) : undefined;
     const paired = new Set(manual ? routesOf(manual).map(r => r.url) : []);
+    return routes.filter(route => !(fromDirectory && !this.proxyRoute(route) && !paired.has(route.url)));
+  }
+  private async selectRoute(gen: number) {
+    let sawMismatch = false, sawReachable = false, legacyLoopback = false;
+    const routes = this.usableSavedRoutes();
+    const fastProbeMs = routes.length > 1 ? 2500 : 8000;
     for (const route of routes) {
-      // Directory hints describe reachability. Only locally paired URLs may receive a saved bearer.
-      if (fromDirectory && !this.proxyRoute(route) && !paired.has(route.url)) continue;
       this.transport?.close?.();
       this.transport = undefined;
       const started = Date.now();
@@ -601,11 +630,29 @@ class Connection implements DeviceConn {
           transport.onMediaReady=changed;this.transport=transport;
         }
         const proxyTok = this.proxySelfToken(route);
-        const info = this.transport
-          ? await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport)
-          : proxyTok
-            ? await call<EnvInfo>(route.url, "/api/env/info", { headers: this.authHeaders(proxyTok) })
-            : await envInfo(route.url);
+        const probeTimeout = route.kind === "connect" ? 8000 : fastProbeMs;
+        let info: EnvInfo;
+        let detectedKind: RouteKind = route.kind;
+        let detectedUrl = route.url;
+        if (this.transport) {
+          info = await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport);
+          if (this.transport.routeKind) detectedKind = this.transport.routeKind;
+          if (this.transport.routeUrl) detectedUrl = this.transport.routeUrl;
+        } else if (this.proxyRoute(route)) {
+          const res = await callRaw<EnvInfo>(
+            route.url,
+            "/api/env/info",
+            proxyTok ? { headers: this.authHeaders(proxyTok) } : {},
+            8000,
+          );
+          info = res.data;
+          const headerKind = res.headers.get("x-pca-route-kind") as RouteKind | null;
+          if (headerKind && headerKind in ROUTE_RANK) detectedKind = headerKind;
+        } else if (isMock()) {
+          info = await envInfo(route.url);
+        } else {
+          info = await call<EnvInfo>(route.url, "/api/env/info", {}, probeTimeout);
+        }
         if (gen !== this.generation) return;
         if (!info?.device_id) continue;
         if (!this.isLocal && info.device_id !== this.key) { sawMismatch = true; continue; }
@@ -626,7 +673,7 @@ class Connection implements DeviceConn {
         this.info = info;
         this.scopes = authenticating ? session?.scopes ?? [] : [...defaultScopes];
         this.verified = true;
-        this.status = { phase: "online", activeUrl: route.url, routeKind: route.kind, latencyMs, lastSeen: Date.now() };
+        this.status = { phase: "online", activeUrl: detectedUrl, routeKind: detectedKind, latencyMs, lastSeen: Date.now() };
         if (this.saved) {
           this.saved = { ...this.saved, scopes: this.scopes, name: this.name, platform: this.platform ?? undefined };
           save(list().map(d => d.id === this.key ? {...d,scopes:this.scopes,name:this.name} : d));
@@ -729,11 +776,23 @@ class Connection implements DeviceConn {
     const gen = this.generation;
     try {
       const proxyTok = this.proxySelfToken(this.route);
-      const info = this.transport
-        ? await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport)
-        : proxyTok
-          ? await call<EnvInfo>(this.base, "/api/env/info", { headers: this.authHeaders(proxyTok) })
-          : await envInfo(this.base);
+      let info: EnvInfo;
+      let nextRouteKind = this.status.routeKind;
+      if (this.transport) {
+        info = await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport);
+      } else if (this.proxyRoute(this.route)) {
+        const res = await callRaw<EnvInfo>(
+          this.base,
+          "/api/env/info",
+          proxyTok ? { headers: this.authHeaders(proxyTok) } : {},
+          8000,
+        );
+        info = res.data;
+        const headerKind = res.headers.get("x-pca-route-kind") as RouteKind | null;
+        if (headerKind && headerKind in ROUTE_RANK) nextRouteKind = headerKind;
+      } else {
+        info = await envInfo(this.base);
+      }
       if (gen !== this.generation) return;
       const sameRole = Boolean(info.capabilities?.includes("remote_only")) === Boolean(this.info?.capabilities?.includes("remote_only"));
       if (info.device_id === this.info?.device_id && sameRole) {
@@ -742,8 +801,9 @@ class Connection implements DeviceConn {
         const scopes = token || route.kind === "connect" ? await this.sessionScopes(route, token ?? "", gen) : defaultScopes;
         if (gen !== this.generation) return;
         this.scopes = scopes;
-        this.status = { ...this.status, lastSeen: Date.now() };
+        this.status = { ...this.status, ...(nextRouteKind ? { routeKind: nextRouteKind } : {}), lastSeen: Date.now() };
         changed();
+        void this.maybeFailback(gen);
         return;
       }
     } catch (e) {
@@ -752,6 +812,31 @@ class Connection implements DeviceConn {
       if (e instanceof DeviceError && (e.status === 401 || e.status === 426)) return this.fail("unauthorized");
     }
     await this.connect();
+  }
+  /** 当前位于备选路线（如云中继）时，每 60s 静默预检更高优先级的直连/局域网路线，可用则自动升级切回 */
+  private async maybeFailback(gen: number) {
+    if (this.isLocal || !this.saved || !this.route || isMock()) return;
+    const now = Date.now();
+    if (now - this.lastFailbackAt < 60_000) return;
+    const routes = this.usableSavedRoutes();
+    const curIdx = routes.findIndex(r => r.url === this.route?.url);
+    if (curIdx <= 0) return;
+    this.lastFailbackAt = now;
+    for (const candidate of routes.slice(0, curIdx)) {
+      if (candidate.url.startsWith("pca://")) continue;
+      if ((this.badDirectRouteUntil.get(candidate.url) ?? 0) > now) continue;
+      try {
+        const probe = await call<EnvInfo>(candidate.url, "/api/env/info", {}, 2000);
+        if (gen !== this.generation) return;
+        if (probe?.device_id === this.key) {
+          this.badDirectRouteUntil.delete(candidate.url);
+          await this.connect();
+          return;
+        }
+      } catch {
+        this.badDirectRouteUntil.set(candidate.url, now + 120_000);
+      }
+    }
   }
   resetIdentity() {
     this.expectedId = null;
@@ -828,8 +913,25 @@ export function startDevices(): () => void {
   running = true;
   getHostConn();
   stopForeground = platform().onForeground(() => {
-    for (const c of registry.values()) if (c.status.phase === "offline" && !c.isKnownCloudOffline) c.wake();
+    for (const c of registry.values()) {
+      c.resetFailbackCooldown();
+      if (c.status.phase === "offline" && !c.isKnownCloudOffline) c.wake();
+      else if (c.status.phase === "online") void c.probe();
+    }
   });
+  const onNetOnline = () => {
+    for (const c of registry.values()) {
+      c.resetFailbackCooldown();
+      if (c.status.phase === "offline" && !c.isKnownCloudOffline) c.wake();
+      else if (c.status.phase === "online") void c.probe();
+    }
+  };
+  if (typeof window !== "undefined") window.addEventListener("online", onNetOnline);
+  const origStop = stopForeground;
+  stopForeground = () => {
+    origStop();
+    if (typeof window !== "undefined") window.removeEventListener("online", onNetOnline);
+  };
   if (isControlOnly()) reconcile(); else void registry.get("local")!.connect();
   return stopDevices;
 }
@@ -910,19 +1012,100 @@ export async function setDesktopCloseBehavior(behavior: CloseBehavior): Promise<
   applyDesktopState(next);
   return next;
 }
-export async function addDevice(url: string, code: string, opts: { localId?: string; label: string }) {
+export async function addDevice(url: string, code: string, opts: { localId?: string; label: string; kind?: RouteKind }) {
   if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");
   const base = norm(url);
   const info = await envInfo(base);
   if (info.device_id === opts.localId || info.device_id === getHostConn().info?.device_id) throw new DeviceError(0, "这是本机，无需添加");
   const { token, scopes } = await exchange(base, code, opts.label);
-  const addedAt = list().find(d => d.id === info.device_id)?.addedAt ?? Date.now();
-  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: [inferRoute(base)], token, enabled: true, addedAt };
+  const existing = list().find(d => d.id === info.device_id);
+  const addedAt = existing?.addedAt ?? Date.now();
+  const nextRoute: DeviceRoute = { ...inferRoute(base), ...(opts.kind ? { kind: opts.kind } : {}) };
+  const mergedRoutes = existing
+    ? [nextRoute, ...(existing.routes ?? [inferRoute(existing.url)]).filter(r => norm(r.url) !== base)]
+    : [nextRoute];
+  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: mergedRoutes, token, enabled: true, addedAt };
   save([...list().filter(d => d.id !== device.id), device]);
   registry.get(device.id)?.destroy();
   registry.delete(device.id);
   reconcile();
   return device;
+}
+
+/** 为已有设备追加一条额外直连线路（如局域网 / Tailscale / 公网 HTTPS / SSH 本地转发）并校验目标设备身份 */
+export async function addDeviceRoute(
+  deviceId: string,
+  rawUrl: string,
+  opts?: { kind?: RouteKind; code?: string; label?: string },
+): Promise<SavedDevice> {
+  if (isMock()) throw new DeviceError(0, "演示模式无法添加线路");
+  const trimmed = rawUrl.trim();
+  const base = norm(/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+  const info = await envInfo(base);
+  if (info.device_id !== deviceId) throw new DeviceError(421, "该地址指向另一台设备，无法合并为同一设备的线路");
+  const existing = list().find(d => d.id === deviceId);
+  let token = existing?.token ?? "";
+  let scopes = existing?.scopes;
+  if (opts?.code?.trim()) {
+    const res = await exchange(base, opts.code.trim().toUpperCase(), opts.label || "客户端");
+    token = res.token;
+    scopes = res.scopes;
+  } else if (!token) {
+    throw new DeviceError(401, "首次添加该设备的直连线路需要填写配对码");
+  }
+  const route: DeviceRoute = { ...inferRoute(base), ...(opts?.kind ? { kind: opts.kind } : {}), ...(opts?.label ? { label: opts.label } : {}) };
+  const prevRoutes = existing ? (existing.routes ?? [inferRoute(existing.url)]).filter(r => norm(r.url) !== base) : [];
+  const nextRoutes = [...prevRoutes, route].sort((a, b) => (a.priority ?? 1000 + ROUTE_RANK[a.kind]) - (b.priority ?? 1000 + ROUTE_RANK[b.kind]));
+  const device: SavedDevice = {
+    id: deviceId,
+    name: existing?.name || info.name,
+    platform: existing?.platform || info.platform,
+    scopes: scopes ?? existing?.scopes,
+    url: nextRoutes[0]?.url ?? base,
+    routes: nextRoutes,
+    token,
+    enabled: existing?.enabled ?? true,
+    addedAt: existing?.addedAt ?? Date.now(),
+  };
+  save([...list().filter(d => d.id !== deviceId), device]);
+  registry.get(deviceId)?.destroy();
+  registry.delete(deviceId);
+  reconcile();
+  return device;
+}
+
+/** 调整已保存设备的线路优先级顺序并立即生效 */
+export function reorderDeviceRoutes(deviceId: string, orderedUrls: string[]) {
+  const existing = list().find(d => d.id === deviceId);
+  if (!existing) return;
+  const rank = new Map(orderedUrls.map((u, i) => [norm(u), i + 1]));
+  const current = existing.routes ?? [inferRoute(existing.url)];
+  const nextRoutes = current
+    .map(r => ({ ...r, url: norm(r.url), priority: rank.get(norm(r.url)) ?? 999 }))
+    .sort((a, b) => a.priority - b.priority);
+  const next: SavedDevice = { ...existing, url: nextRoutes[0]?.url ?? existing.url, routes: nextRoutes };
+  save(list().map(d => d.id === deviceId ? next : d));
+  registry.get(deviceId)?.destroy();
+  registry.delete(deviceId);
+  reconcile();
+}
+
+/** 删除单条已保存线路（若为非云端设备的唯一线路则拒绝，提示改为忘记设备） */
+export function removeDeviceRoute(deviceId: string, targetUrl: string) {
+  const existing = list().find(d => d.id === deviceId);
+  if (!existing) return;
+  const target = norm(targetUrl);
+  const remaining = (existing.routes ?? [inferRoute(existing.url)]).filter(r => norm(r.url) !== target);
+  const inCloud = directory.some(d => d.device_id === deviceId);
+  if (remaining.length === 0) {
+    if (!inCloud) throw new DeviceError(400, "这是该设备的唯一线路，如需移除请使用「忘记设备」");
+    save(list().filter(d => d.id !== deviceId));
+  } else {
+    save(list().map(d => d.id === deviceId ? { ...d, url: remaining[0].url, routes: remaining } : d));
+  }
+  registry.get(deviceId)?.destroy();
+  registry.delete(deviceId);
+  reconcile();
 }
 export function forgetDevice(id: string) { save(list().filter(d => d.id !== id)); reconcile(); }
 export function setDeviceEnabled(id: string, enabled: boolean) {

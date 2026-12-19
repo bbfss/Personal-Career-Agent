@@ -2,14 +2,18 @@ import type { StreamHandlers } from "../platform";
 import { platform } from "../platform";
 import { MuxClient, UnconfirmedMutation, openSse } from "./mux";
 import { begin, finishClient, json, parse, RecordChannel, type Identity } from "./crypto";
-import type { FleetHead } from "../cp-types";
+import type { FleetHead, RouteHint } from "../cp-types";
 import type { AccountRoom } from "./room";
+
+export type TunnelRouteKind = "lan" | "tailscale" | "direct" | "connect";
 
 export interface DeviceTransport {
   fetch(path: string, init?: RequestInit): Promise<Response>;
   openEventStream(path: string, h: StreamHandlers): { close(): void } | null;
   mediaUrl?(path: string): string;
   onMediaReady?: () => void;
+  routeKind?: TunnelRouteKind;
+  routeUrl?: string;
   close?(): void;
 }
 export class HttpTransport implements DeviceTransport {
@@ -98,6 +102,8 @@ const safeMime = (type: string) =>
   );
 export class TunnelTransport implements DeviceTransport {
   onMediaReady?: () => void;
+  readonly routeKind: TunnelRouteKind;
+  readonly routeUrl?: string;
   private loading = new Set<string>();
   readonly paths = new Map<string, string>();
   private blobs = new Set<string>();
@@ -105,7 +111,11 @@ export class TunnelTransport implements DeviceTransport {
   constructor(
     readonly mux: MuxClient,
     private disconnect = () => {},
-  ) {}
+    meta?: { routeKind?: TunnelRouteKind; routeUrl?: string },
+  ) {
+    this.routeKind = meta?.routeKind ?? "connect";
+    this.routeUrl = meta?.routeUrl;
+  }
   fetch(path: string, init?: RequestInit) {
     return this.mux.fetch(path, init);
   }
@@ -239,7 +249,7 @@ export async function connectTunnel(
                     throw e;
                   })),
             );
-            transport = new TunnelTransport(mux, close);
+            transport = new TunnelTransport(mux, close, { routeKind: "connect", routeUrl: "room" });
             clearTimeout(timer);
             resolve(transport);
           } else if (kind === 2 && transport && channel) transport.mux.receive(await channel.open(payload));
@@ -258,4 +268,180 @@ export async function connectTunnel(
       close();
     }
   });
+}
+
+const DIRECT_HINT_RANK: Record<RouteHint["kind"], number> = { lan: 0, tailscale: 1, direct: 2 };
+const DIRECT_COOLDOWN_MS = 60_000;
+const badDirectHints = new Map<string, number>();
+
+export function clearDirectHintCooldowns() {
+  badDirectHints.clear();
+}
+
+export function directTunnelCandidates(
+  hints: readonly RouteHint[],
+  pageOrigin?: string,
+  now = Date.now(),
+): { kind: RouteHint["kind"]; httpUrl: string; wsUrl: string }[] {
+  const httpsPage = !!pageOrigin && pageOrigin.startsWith("https:");
+  const seen = new Set<string>();
+  const out: { rank: number; kind: RouteHint["kind"]; httpUrl: string; wsUrl: string }[] = [];
+  for (const h of hints) {
+    if (!(h.kind in DIRECT_HINT_RANK)) continue;
+    let u: URL;
+    try {
+      u = new URL(h.url);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:" && u.protocol !== "ws:" && u.protocol !== "wss:") continue;
+    const isSecure = u.protocol === "https:" || u.protocol === "wss:";
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const isLoopback = host === "localhost" || host === "::1" || host.startsWith("127.");
+    if (httpsPage && !isSecure && !isLoopback) continue;
+    const basePath = u.pathname.replace(/\/+$/, "");
+    const wsUrl = `${isSecure ? "wss:" : "ws:"}//${u.host}${basePath}/api/tunnel`;
+    const httpUrl = `${isSecure ? "https:" : "http:"}//${u.host}${basePath}`;
+    if (seen.has(wsUrl)) continue;
+    const failedAt = badDirectHints.get(wsUrl);
+    if (failedAt !== undefined && now - failedAt < DIRECT_COOLDOWN_MS) continue;
+    seen.add(wsUrl);
+    out.push({ rank: DIRECT_HINT_RANK[h.kind], kind: h.kind, httpUrl, wsUrl });
+  }
+  out.sort((a, b) => a.rank - b.rank);
+  return out.map(({ kind, httpUrl, wsUrl }) => ({ kind, httpUrl, wsUrl }));
+}
+
+export async function connectDirectTunnel(
+  wsUrl: string,
+  routeKind: RouteHint["kind"],
+  routeUrl: string,
+  account: string,
+  device: string,
+  id: Identity,
+  head: FleetHead,
+  authorize: (pub: string, head: FleetHead) => Promise<void | FleetHead>,
+  timeoutMs = 2500,
+): Promise<TunnelTransport> {
+  if (typeof WebSocket === "undefined") throw Error("WebSocket unavailable");
+  const start = await begin(account, device);
+  return new Promise<TunnelTransport>((resolve, reject) => {
+    let ws: WebSocket | undefined;
+    let channel: RecordChannel | undefined;
+    let transport: TunnelTransport | undefined;
+    let closed = false;
+    let outgoing = Promise.resolve();
+    let incoming = Promise.resolve();
+    const close = (cause?: unknown) => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      if (ws) {
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        try { ws.close(); } catch { /* ignore */ }
+      }
+      channel?.close();
+      transport?.close();
+      reject(cause instanceof Error ? cause : Error("Direct tunnel disconnected"));
+    };
+    const timer = setTimeout(() => close(Error("Direct tunnel timed out")), timeoutMs);
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+    } catch (e) {
+      close(e);
+      return;
+    }
+    const sock = ws;
+    sock.onopen = () => {
+      if (closed) return;
+      try {
+        sock.send(JSON.stringify(start.c1));
+      } catch (e) {
+        close(e);
+      }
+    };
+    sock.onerror = () => close(Error("Direct tunnel failed"));
+    sock.onclose = () => close(Error("Direct tunnel closed"));
+    sock.onmessage = ({ data }) => {
+      incoming = incoming
+        .then(async () => {
+          if (closed) return;
+          if (!channel && typeof data === "string") {
+            const s1 = JSON.parse(data);
+            const result = await finishClient(start, s1, id, "client", head, authorize);
+            if (closed) return;
+            channel = new RecordChannel(result.keys, 0);
+            sock.send(JSON.stringify(result.c2));
+            const mux = new MuxClient(
+              (plain) =>
+                (outgoing = outgoing
+                  .then(async () => {
+                    if (closed || sock.readyState !== 1) throw Error("Direct tunnel disconnected");
+                    sock.send(await channel!.seal(plain));
+                  })
+                  .catch((e) => {
+                    close(e);
+                    throw e;
+                  })),
+            );
+            transport = new TunnelTransport(mux, close, { routeKind, routeUrl });
+            clearTimeout(timer);
+            resolve(transport);
+          } else if (channel && transport && typeof data !== "string") {
+            const bytes = data instanceof Uint8Array
+              ? data
+              : data instanceof ArrayBuffer
+                ? new Uint8Array(data)
+                : new Uint8Array(await (data as Blob).arrayBuffer());
+            transport.mux.receive(await channel.open(bytes));
+          } else {
+            throw Error("Unexpected direct tunnel frame");
+          }
+        })
+        .catch(close);
+    };
+  });
+}
+
+/** 优先竞速直连 E2EE WebSocket（LAN / Tailscale / 公网 HTTPS），失败或超时后自动无缝回退到云中继 Room */
+export async function connectBestTunnel(
+  room: AccountRoom,
+  to: string,
+  account: string,
+  device: string,
+  id: Identity,
+  head: FleetHead,
+  authorize: (pub: string, head: FleetHead) => Promise<void | FleetHead>,
+  hints: readonly RouteHint[] = [],
+  opts?: { pageOrigin?: string; directTimeoutMs?: number },
+): Promise<TunnelTransport> {
+  const candidates = directTunnelCandidates(hints, opts?.pageOrigin);
+  if (candidates.length > 0 && typeof WebSocket !== "undefined") {
+    const directTimeout = opts?.directTimeoutMs ?? 2000;
+    let settled: TunnelTransport | undefined;
+    const attempts = candidates.map((c) =>
+      connectDirectTunnel(c.wsUrl, c.kind, c.httpUrl, account, device, id, head, authorize, directTimeout).then(
+        (tr) => {
+          badDirectHints.delete(c.wsUrl);
+          if (settled) {
+            tr.close();
+            throw Error("Direct winner already selected");
+          }
+          settled = tr;
+          return tr;
+        },
+        (err) => {
+          badDirectHints.set(c.wsUrl, Date.now());
+          throw err;
+        },
+      ),
+    );
+    try {
+      return await Promise.any(attempts);
+    } catch {
+      // 全部直连候选失败或超时 -> 静默回退到云中继 Room
+    }
+  }
+  return connectTunnel(room, to, account, device, id, head, authorize);
 }

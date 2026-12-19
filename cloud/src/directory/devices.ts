@@ -25,6 +25,34 @@ function cleanDisplay(raw?: string | null): string | null {
   return s && !HEX_FP_RE.test(s) ? s : null
 }
 
+const VALID_HINT_KINDS = new Set(['lan', 'tailscale', 'direct'])
+
+export function sanitizeRouteHints(raw: unknown): { kind: 'lan' | 'tailscale' | 'direct'; url: string }[] {
+  if (!Array.isArray(raw)) return []
+  const out: { kind: 'lan' | 'tailscale' | 'direct'; url: string }[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const k = obj.kind
+    const u = typeof obj.url === 'string' ? obj.url.trim() : ''
+    if (typeof k !== 'string' || !VALID_HINT_KINDS.has(k) || !u || u.length > 512) continue
+    try {
+      const parsed = new URL(u)
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) continue
+      const normalized = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
+      const dedup = `${k}:${normalized}`
+      if (seen.has(dedup)) continue
+      seen.add(dedup)
+      out.push({ kind: k as 'lan' | 'tailscale' | 'direct', url: normalized })
+      if (out.length >= 16) break
+    } catch {
+      continue
+    }
+  }
+  return out
+}
+
 export const fingerprint = async (pub: string) =>
   hex((await digest(decode(binary(pub, 32)))).slice(0, 16))
 export const tabFingerprint = async (pub: string, tabId: string) => {
@@ -88,7 +116,7 @@ export function directory(app: App) {
         reportedName,
         plat,
         JSON.stringify(b.capabilities ?? []),
-        JSON.stringify(b.route_hints ?? []),
+        JSON.stringify(sanitizeRouteHints(b.route_hints)),
         now,
       ]
     const same = await db.run(

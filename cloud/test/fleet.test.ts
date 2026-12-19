@@ -1411,3 +1411,22 @@ it('enforces full-member removal guards, atomic device hiding, signed removal-pr
   )
   expect(delRes.status).toBe(200)
 })
+
+it('sanitizes device route_hints for lan, tailscale, and direct endpoints', async () => {
+  const { sanitizeRouteHints } = await import('../src/directory/devices')
+  expect(
+    sanitizeRouteHints([
+      { kind: 'lan', url: 'http://192.168.1.10:8787/' },
+      { kind: 'tailscale', url: 'https://mac.tail.ts.net/' },
+      { kind: 'direct', url: 'https://agent.example.com/' },
+      { kind: 'direct', url: 'https://agent.example.com' }, // duplicate after normalization
+      { kind: 'unknown', url: 'https://bad.example.com' },
+      { kind: 'direct', url: 'javascript:alert(1)' },
+      { kind: 'direct', url: 'https://user:pass@secret.example.com' },
+    ]),
+  ).toEqual([
+    { kind: 'lan', url: 'http://192.168.1.10:8787' },
+    { kind: 'tailscale', url: 'https://mac.tail.ts.net' },
+    { kind: 'direct', url: 'https://agent.example.com' },
+  ])
+})

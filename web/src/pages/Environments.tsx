@@ -3,19 +3,19 @@
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, MessagesSquare, Monitor, Plus, RefreshCw, Server, ShieldCheck,
+  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server, ShieldCheck,
   SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setRequireApproval, setScope,
+  addDevice, addDeviceRoute, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, hostedPairingLink, isControlOnly, pairingLink, parsePairing, platform,
+  refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setRequireApproval, setScope,
   unlinkIdentity, useAccount, useDesktopHostState, useDevices, watchDevices,
-  type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
-  type SavedDevice,
+  type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
+  type SavedDevice, type SshTunnelInfo,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from "../core/cp-types";
-import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
+import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useMedia } from "../ui";
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
 import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
@@ -522,11 +522,12 @@ export function VpsBind() {
 
 // ---------------------------------------------------------------- 添加环境
 
-type AddTab = "computer" | "server" | "phone";
+type AddTab = "computer" | "server" | "phone" | "direct";
 const ADD_TABS: { key: AddTab; label: string; icon: ReactNode }[] = [
   { key: "computer", label: "电脑", icon: <Laptop className="h-3.5 w-3.5" /> },
   { key: "server", label: "服务器 VPS", icon: <Server className="h-3.5 w-3.5" /> },
   { key: "phone", label: "手机", icon: <Smartphone className="h-3.5 w-3.5" /> },
+  { key: "direct", label: "直连 / SSH", icon: <Link2 className="h-3.5 w-3.5" /> },
 ];
 
 function Steps({ items }: { items: ReactNode[] }) {
@@ -537,7 +538,169 @@ function Steps({ items }: { items: ReactNode[] }) {
   );
 }
 
-function AddEnvironmentModal({ open, onClose, onLan }: { open: boolean; onClose: () => void; onLan: () => void }) {
+function DirectOrSshPanel({ onDone, localId, localName, localClient }: {
+  onDone: () => void; localId?: string; localName?: string; localClient?: ApiClient;
+}) {
+  const [mode, setMode] = useState<"pair" | "ssh">("pair");
+  const [address, setAddress] = useState("");
+  const [code, setCode] = useState("");
+  const [sshTarget, setSshTarget] = useState("");
+  const [remotePort, setRemotePort] = useState("8787");
+  const [sshPort, setSshPort] = useState("22");
+  const [sshCode, setSshCode] = useState("");
+  const [tunnel, setTunnel] = useState<SshTunnelInfo | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const linkHasCode = /[#&]pair=/.test(address);
+  const controlOnly = isControlOnly();
+
+  const submitPair = async () => {
+    const parsed = parsePairing(address, code);
+    if (!parsed) return setError(address.trim() ? "缺少配对码" : "请填写配对链接或地址");
+    setBusy(true);
+    setError("");
+    try {
+      const d = await addDevice(parsed.url, parsed.code, { localId, label: localName ? `${localName}（客户端）` : "客户端" });
+      toast(`已添加 ${d.name}`, "ok");
+      onDone();
+    } catch (e) {
+      setError(errText(e) === "需要有效凭据" ? "配对码无效或已过期" : errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitSsh = async () => {
+    if (!localClient) return setError("本机服务未连接");
+    if (!sshTarget.trim()) return setError("请填写 SSH 目标（如 user@host）");
+    const rPort = Number(remotePort);
+    const sPort = Number(sshPort);
+    if (!Number.isInteger(rPort) || rPort < 1 || rPort > 65535) return setError("远端端口无效");
+    if (!Number.isInteger(sPort) || sPort < 1 || sPort > 65535) return setError("SSH 端口无效");
+    setBusy(true);
+    setError("");
+    try {
+      const created = await localClient.createSshTunnel({ target: sshTarget.trim(), remote_port: rPort, ssh_port: sPort });
+      setTunnel(created);
+      if (sshCode.trim()) {
+        const d = await addDevice(created.local_url, sshCode.trim().toUpperCase(), {
+          localId,
+          kind: "ssh",
+          label: localName ? `${localName}（SSH）` : "SSH 客户端",
+        });
+        toast(`已通过 SSH 连接 ${d.name}`, "ok");
+        onDone();
+      } else {
+        toast(`隧道已建立：${created.local_url}`, "ok");
+      }
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pairTunnel = async () => {
+    if (!tunnel) return;
+    if (!sshCode.trim()) return setError("请输入目标设备的配对码");
+    setBusy(true);
+    setError("");
+    try {
+      const d = await addDevice(tunnel.local_url, sshCode.trim().toUpperCase(), {
+        localId,
+        kind: "ssh",
+        label: localName ? `${localName}（SSH）` : "SSH 客户端",
+      });
+      toast(`已通过 SSH 连接 ${d.name}`, "ok");
+      onDone();
+    } catch (e) {
+      setError(errText(e) === "需要有效凭据" ? "配对码无效或已过期" : errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const manualSshCmd = `ssh -N -L 8788:127.0.0.1:${remotePort || "8787"} ${sshTarget.trim() || "user@host"}`;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="seg self-start" role="tablist" aria-label="直连方式">
+        <button type="button" role="tab" aria-selected={mode === "pair"} className={cx("seg-item", mode === "pair" && "seg-on")} onClick={() => { setMode("pair"); setError(""); }}>
+          局域网 / Tailscale / 公网
+        </button>
+        <button type="button" role="tab" aria-selected={mode === "ssh"} className={cx("seg-item", mode === "ssh" && "seg-on")} onClick={() => { setMode("ssh"); setError(""); }}>
+          SSH 端口转发
+        </button>
+      </div>
+      {mode === "pair" ? (
+        <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void submitPair(); }}>
+          <label className="flex flex-col gap-1">
+            <span className="text-2xs font-medium text-fg">配对链接或直连地址</span>
+            <input className="input" value={address} onChange={(e) => setAddress(e.target.value)}
+              placeholder="https://node.ts.net/#pair=… 或 192.168.1.30:8787" spellCheck={false} autoCapitalize="off" />
+          </label>
+          {!linkHasCode && (
+            <label className="flex flex-col gap-1">
+              <span className="text-2xs font-medium text-fg">配对码</span>
+              <input className="input font-mono uppercase tracking-wider" value={code} onChange={(e) => setCode(e.target.value)}
+                placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
+            </label>
+          )}
+          {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+          <div className="flex justify-end">
+            <button type="submit" className="btn-primary" disabled={busy}>{busy ? <Spinner /> : "连接"}</button>
+          </div>
+        </form>
+      ) : controlOnly ? (
+        <div className="flex flex-col gap-2.5">
+          <p className="text-2xs text-muted">在本地终端建立 SSH 端口转发后，通过桌面端连接 <code className="font-mono">http://127.0.0.1:8788</code>：</p>
+          <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+            <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">{manualSshCmd}</code>
+            <CopyButton text={manualSshCmd} />
+          </div>
+        </div>
+      ) : (
+        <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void (tunnel ? pairTunnel() : submitSsh()); }}>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_88px_72px]">
+            <label className="flex flex-col gap-1">
+              <span className="text-2xs font-medium text-fg">SSH 目标</span>
+              <input className="input font-mono" value={sshTarget} onChange={(e) => setSshTarget(e.target.value)}
+                placeholder="user@host" disabled={!!tunnel} spellCheck={false} autoCapitalize="off" />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-2xs font-medium text-fg">远端端口</span>
+              <input className="input font-mono" value={remotePort} onChange={(e) => setRemotePort(e.target.value)} disabled={!!tunnel} />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-2xs font-medium text-fg">SSH 端口</span>
+              <input className="input font-mono" value={sshPort} onChange={(e) => setSshPort(e.target.value)} disabled={!!tunnel} />
+            </label>
+          </div>
+          {tunnel && (
+            <div className="rounded-lg border border-ok/40 bg-ok/5 px-2.5 py-2 text-2xs text-fg">
+              隧道已就绪：<code className="font-mono">{tunnel.local_url}</code>
+              {tunnel.device_name && <span className="text-muted"> · {tunnel.device_name}</span>}
+            </div>
+          )}
+          <label className="flex flex-col gap-1">
+            <span className="text-2xs font-medium text-fg">目标配对码（在远端运行 <code className="font-mono">python -m core.connector pair</code> 获取）</span>
+            <input className="input font-mono uppercase tracking-wider" value={sshCode} onChange={(e) => setSshCode(e.target.value)}
+              placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
+          </label>
+          {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+          <div className="flex justify-end gap-2">
+            {tunnel && <button type="button" className="btn-ghost" onClick={() => { setTunnel(null); setError(""); }}>重设</button>}
+            <button type="submit" className="btn-primary" disabled={busy}>{busy ? <Spinner /> : tunnel ? "配对并连接" : "建立隧道"}</button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function AddEnvironmentModal({ open, onClose, onLan, localId, localName, localClient }: {
+  open: boolean; onClose: () => void; onLan: () => void; localId?: string; localName?: string; localClient?: ApiClient;
+}) {
   const [tab, setTab] = useState<AddTab>("computer");
   const st = useEnrollState();
   useEffect(() => {
@@ -545,7 +708,7 @@ function AddEnvironmentModal({ open, onClose, onLan }: { open: boolean; onClose:
   }, [open]);
   const who = st.account ? `登录同一账号 ${st.account.contact_email ?? st.account.display_name}` : "登录同一个账号";
   return (
-    <Modal open={open} onClose={onClose} title="添加环境" width={480}>
+    <Modal open={open} onClose={onClose} title="添加环境" width={520}>
       <div className="flex flex-col gap-4">
         <div className="seg self-start" role="tablist" aria-label="设备类型">
           {ADD_TABS.map((t) => (
@@ -576,10 +739,15 @@ function AddEnvironmentModal({ open, onClose, onLan }: { open: boolean; onClose:
               </div>
             </div>
           )}
+          {tab === "direct" && (
+            <DirectOrSshPanel onDone={onClose} localId={localId} localName={localName} localClient={localClient} />
+          )}
         </div>
-        <div className="border-t border-line/50 pt-3">
-          <button type="button" className="text-action" onClick={onLan}><Wifi className="h-3.5 w-3.5" />离线局域网配对（无需账号）</button>
-        </div>
+        {tab !== "direct" && (
+          <div className="border-t border-line/50 pt-3">
+            <button type="button" className="text-action" onClick={onLan}><Wifi className="h-3.5 w-3.5" />离线局域网配对（无需账号）</button>
+          </div>
+        )}
       </div>
     </Modal>
   );
@@ -644,7 +812,135 @@ function LanPairDialog({ open, onClose, localId, localName }: {
 
 // ---------------------------------------------------------------- 环境
 
-function DeviceMenu({ device, cloud, canRemove }: { device: SavedDevice; cloud?: CloudDevice; canRemove: boolean }) {
+function DeviceRoutesModal({ device, status, onClose }: {
+  device: SavedDevice | null; status?: DeviceStatus; onClose: () => void;
+}) {
+  const [url, setUrl] = useState("");
+  const [code, setCode] = useState("");
+  const [kind, setKind] = useState<"auto" | RouteKind>("auto");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (device) {
+      setUrl("");
+      setCode("");
+      setKind("auto");
+      setError("");
+    }
+  }, [device?.id]);
+  if (!device) return null;
+  const allRoutes = routesOf(device);
+  const manualRoutes = allRoutes.filter((r) => !r.learned && r.kind !== "connect");
+  const move = (targetUrl: string, delta: -1 | 1) => {
+    const idx = manualRoutes.findIndex((r) => r.url === targetUrl);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= manualRoutes.length) return;
+    const copy = manualRoutes.map((r) => r.url);
+    [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+    reorderDeviceRoutes(device.id, copy);
+    toast("已更新线路优先级", "ok");
+  };
+  const remove = (r: DeviceRoute) => {
+    try {
+      removeDeviceRoute(device.id, r.url);
+      toast("已移除线路", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  };
+  const add = async () => {
+    const parsed = parsePairing(url, code);
+    const targetUrl = parsed?.url ?? url.trim();
+    const pairCode = parsed?.code ?? code.trim();
+    if (!targetUrl) return setError("请填写线路地址");
+    setBusy(true);
+    setError("");
+    try {
+      await addDeviceRoute(device.id, targetUrl, {
+        ...(kind !== "auto" ? { kind } : {}),
+        ...(pairCode ? { code: pairCode } : {}),
+      });
+      setUrl("");
+      setCode("");
+      toast("已添加线路", "ok");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open={!!device} onClose={onClose} title={`${device.name} · 连接线路`} width={500}>
+      <div className="flex flex-col gap-4">
+        <div className="overflow-hidden rounded-xl border border-line/60 [&>*+*]:border-t [&>*+*]:border-line/50">
+          {allRoutes.map((r) => {
+            const active = status?.phase === "online" && (status.activeUrl === r.url || (r.kind === "connect" && status.routeKind === "connect"));
+            const manualIdx = manualRoutes.findIndex((m) => m.url === r.url);
+            const isManual = manualIdx >= 0;
+            return (
+              <div key={`${r.kind}:${r.url}`} className="flex items-center justify-between gap-2 px-3 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-sm font-medium text-fg">{ROUTE_TEXT[r.kind]}</span>
+                    {active && <span className="rounded bg-ok/15 px-1.5 py-px text-[10px] font-medium text-ok">在用</span>}
+                    {r.learned && <span className="rounded bg-sunken px-1.5 py-px text-[10px] text-muted">自动发现</span>}
+                  </div>
+                  <p className="truncate font-mono text-2xs text-muted">{r.kind === "connect" ? "端到端加密云中继" : r.url}</p>
+                </div>
+                {isManual && (
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button type="button" className="icon-btn h-7 w-7" aria-label="提高优先级" disabled={manualIdx === 0} onClick={() => move(r.url, -1)}>
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" className="icon-btn h-7 w-7" aria-label="降低优先级" disabled={manualIdx === manualRoutes.length - 1} onClick={() => move(r.url, 1)}>
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" className="icon-btn h-7 w-7 text-danger" aria-label="删除线路" onClick={() => remove(r)}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <form className="flex flex-col gap-2.5 border-t border-line/50 pt-3" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-2xs font-medium text-fg">添加新线路</span>
+            <Select
+              aria-label="线路类型"
+              className="h-7 min-w-[108px] py-0 text-2xs"
+              value={kind}
+              onChange={(v) => setKind(v as "auto" | RouteKind)}
+              options={[
+                { value: "auto", label: "自动识别" },
+                { value: "lan", label: "局域网" },
+                { value: "tailscale", label: "Tailscale" },
+                { value: "direct", label: "公网直连" },
+                { value: "ssh", label: "SSH 转发" },
+              ]}
+            />
+          </div>
+          <input className="input" value={url} onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://node.ts.net 或 http://192.168.1.30:8787" spellCheck={false} autoCapitalize="off" />
+          {!device.token && !/[#&]pair=/.test(url) && (
+            <input className="input font-mono uppercase tracking-wider" value={code} onChange={(e) => setCode(e.target.value)}
+              placeholder="首次添加直连线路需填配对码（XXXXX-XXXXX）" spellCheck={false} autoCapitalize="characters" />
+          )}
+          {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-ghost" onClick={onClose}>关闭</button>
+            <button type="submit" className="btn-primary" disabled={busy}>{busy ? <Spinner /> : "添加线路"}</button>
+          </div>
+        </form>
+      </div>
+    </Modal>
+  );
+}
+
+function DeviceMenu({ device, cloud, canRemove, onManageRoutes }: {
+  device: SavedDevice; cloud?: CloudDevice; canRemove: boolean; onManageRoutes: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const cloudOnly = !!cloud && !device.token;
   return (
@@ -656,6 +952,9 @@ function DeviceMenu({ device, cloud, canRemove }: { device: SavedDevice; cloud?:
         {device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); go("models", undefined, device.id); }}>
           <SlidersHorizontal className="h-4 w-4" />管理设置
         </button>}
+        <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); onManageRoutes(); }}>
+          <Route className="h-4 w-4" />管理线路
+        </button>
         {!cloudOnly && <>
           <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void platform().clipboard.writeText(device.url).then(() => toast("已复制地址", "ok")); }}>
             <Copy className="h-4 w-4" />复制地址
@@ -693,11 +992,17 @@ function DeviceActions({ id, enabled, status }: { id: DeviceKey; enabled: boolea
 }
 
 function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
-  const parts = [`通过 ${routeText(device.url, status)}`];
   const phase = status?.phase ?? "connecting";
-  parts.push(PHASE_TEXT[phase]);
-  if (phase === "online" && status?.latencyMs !== undefined) parts.push(`${status.latencyMs} ms`);
-  if ((phase === "offline" || phase === "disabled") && status?.lastSeen) parts.push(`${ago(status.lastSeen)}在线`);
+  const parts: string[] = [];
+  if (phase === "online") {
+    const host = safeHost(status?.activeUrl || device.url);
+    parts.push(status?.routeKind === "connect" ? "端到端加密" : host || routeText(device.url, status));
+    const total = routesOf(device).length;
+    if (total > 1) parts.push(`${total} 条线路`);
+  } else {
+    parts.push(PHASE_TEXT[phase]);
+    if ((phase === "offline" || phase === "disabled") && status?.lastSeen) parts.push(`${ago(status.lastSeen)}在线`);
+  }
   return parts.join(" · ");
 }
 
@@ -886,6 +1191,25 @@ function selfRouteLabel(route: string, enabled: boolean, st?: DeviceStatus) {
     case "disabled": return "已关闭";
     default: return "连接中";
   }
+}
+
+/** 与地图连线同款的当前连接方式标签（列表行、本机行与详情条共用） */
+function RoutePill({ wire, label, onClick, title }: {
+  wire: WireState; label: string; onClick?: () => void; title?: string;
+}) {
+  const cls = cx(
+    "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 tabular-nums shadow-[0_1px_2px_rgb(0_0_0/0.04)]",
+    WIRE[wire].pill,
+    onClick && "cursor-pointer transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+  );
+  if (onClick) {
+    return (
+      <button type="button" className={cls} onClick={onClick} title={title ?? "查看或管理连接线路"}>
+        {label}
+      </button>
+    );
+  }
+  return <span className={cls} title={title}>{label}</span>;
 }
 
 const NODE_W = 224, NODE_H = 56, COL_GAP = 216, ROW_GAP = 14, PAD_X = 20, PAD_Y = 14, HEAD = 30;
@@ -1314,7 +1638,7 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
         </Disclosure>
       )}
       {hasLanServer && (
-        <Disclosure icon={<Wifi />} title="临时局域网配对" summary="同一网络的设备免账号扫码临时连入，可随时踢出" defaultOpen={!signedIn}>
+        <Disclosure icon={<Wifi />} title="局域网与直连访问" summary="局域网、Tailscale、自定义直连地址与临时配对" defaultOpen={!signedIn}>
           <LanSharingSection inline />
         </Disclosure>
       )}
@@ -1336,6 +1660,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const localIsServer = !controlOnly && !local.isRemoteOnly;
   const [adding, setAdding] = useState(routeId === "add");
   const [lan, setLan] = useState(routeId === "lan");
+  const [routesTargetId, setRoutesTargetId] = useState<string | null>(null);
   useEffect(() => {
     if (routeId === "lan") setLan(true);
     if (routeId === "add") setAdding(true);
@@ -1371,14 +1696,17 @@ export default function Environments({ routeId }: { routeId?: string }) {
     const cloud = cloudById.get(d.id);
     const ep = endpointByDevice.get(d.id);
     const cloudOnly = !!cloud && !d.token;
+    const wire = wireState(d.enabled, status);
+    const label = selfRouteLabel(routeText(d.url, status), d.enabled, status);
     return (
       <EnvironmentRow key={d.id} icon={deviceIcon(d)} dot={statusDotOf(d.enabled, status)}
         label={<InlineEndpointName endpoint={ep} fallbackName={d.name} canEdit={canManageAll || ep?.public_key === st.self} />}
         subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
         dimmed={!d.enabled}>
+        <RoutePill wire={wire} label={label} onClick={() => setRoutesTargetId(d.id)} />
         <DeviceActions id={d.id} enabled={d.enabled} status={status} />
         {!cloudOnly && <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />}
-        <DeviceMenu device={d} cloud={cloud} canRemove={st.canApprove} />
+        <DeviceMenu device={d} cloud={cloud} canRemove={st.canApprove} onManageRoutes={() => setRoutesTargetId(d.id)} />
       </EnvironmentRow>
     );
   };
@@ -1394,7 +1722,8 @@ export default function Environments({ routeId }: { routeId?: string }) {
       }
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
-        : info ? `本机 · AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+        : info ? `AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+      <RoutePill wire={wireState(true, localStatus)} label={selfRouteLabel("本机", true, localStatus)} />
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
@@ -1405,17 +1734,18 @@ export default function Environments({ routeId }: { routeId?: string }) {
       online: localStatus?.phase === "online" || !!localEndpoint?.online,
       selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus),
       icon: <Laptop />, dot: statusDotOf(true, localStatus), bad: localErr,
-      sub: localStatus?.phase === "online" ? "AI 服务端 · 正在运行" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
+      sub: localStatus?.phase === "online" ? "本机 · AI 服务端" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
     } satisfies TopoServer]),
     ...others.map((d): TopoServer => {
       const s = statusOf(d);
       const ep = endpointByDevice.get(d.id);
+      const route = selfRouteLabel(routeText(d.url, s), d.enabled, s);
       return {
         id: d.id, deviceId: d.id, name: d.name,
         online: ep?.online ?? cloudById.get(d.id)?.online ?? s?.phase === "online",
-        selfWire: wireState(d.enabled, s), selfLabel: selfRouteLabel(routeText(d.url, s), d.enabled, s),
+        selfWire: wireState(d.enabled, s), selfLabel: route,
         icon: deviceIcon(d), dot: statusDotOf(d.enabled, s), dim: !d.enabled, bad: s?.phase === "unauthorized" || s?.phase === "mismatch",
-        sub: !d.enabled ? PHASE_TEXT.disabled : s?.phase === "online" ? (s.latencyMs !== undefined ? `已连接 · ${s.latencyMs} ms` : "已连接") : PHASE_TEXT[s?.phase ?? "connecting"],
+        sub: route,
       };
     }),
     ...pending.map((r): TopoServer => ({
@@ -1490,8 +1820,14 @@ export default function Environments({ routeId }: { routeId?: string }) {
         )}
       </SettingsSection>
       <AccessSecurity hasLanServer={hasLanServer} />
-      <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }} />
+      <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }}
+        localId={info?.device_id} localName={info?.name} localClient={!controlOnly ? local.client : undefined} />
       <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />
+      <DeviceRoutesModal
+        device={routesTargetId ? devices.find((d) => d.id === routesTargetId) ?? null : null}
+        status={routesTargetId ? statusOf(devices.find((d) => d.id === routesTargetId)!) : undefined}
+        onClose={() => setRoutesTargetId(null)}
+      />
     </Page>
   );
 }
@@ -1502,10 +1838,25 @@ function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; 
   const [scope, setScope] = useState<"operate" | "read">("operate");
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [busy, setBusy] = useState(false);
+  const endpoints = network.endpoints?.length
+    ? network.endpoints
+    : (network.addresses.length ? network.addresses : [base]).map((url) => ({
+        kind: "lan" as const,
+        url,
+        label: routeLabel(url),
+        https: url.startsWith("https://"),
+      }));
+  const [pickedUrl, setPickedUrl] = useState<string>(endpoints[0]?.url ?? base);
+  useEffect(() => {
+    if (!endpoints.some((e) => e.url === pickedUrl)) {
+      setPickedUrl(endpoints[0]?.url ?? base);
+    }
+  }, [endpoints.map((e) => e.url).join("|"), base]);
   const countdown = useCountdown(pairing?.expires_at);
   const expired = countdown?.left === 0;
-  // 配对链接用对方能访问到的地址：局域网地址优先，其次当前设备地址
-  const link = pairing ? pairingLink(network.addresses[0] ?? base, pairing.code) : "";
+  const activeUrl = pickedUrl || endpoints[0]?.url || base;
+  const link = pairing ? pairingLink(activeUrl, pairing.code) : "";
+  const hostedLink = pairing ? hostedPairingLink(activeUrl, pairing.code, CONTROL_URL) : null;
   const create = async () => {
     setBusy(true);
     try {
@@ -1518,7 +1869,7 @@ function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; 
   };
   if (!pairing || expired) {
     return (
-      <SettingsRow title="临时配对链接" description={expired ? "配对链接已过期" : "免密码扫码连入局域网，可随时在任意端踢出"}
+      <SettingsRow title="临时配对链接" description={expired ? "配对链接已过期" : "免账号扫码连入，可随时在任意端踢出"}
         control={<>
           <div className="seg" role="group" aria-label="临时访客权限">
             {(["operate", "read"] as const).map((s) => (
@@ -1533,24 +1884,42 @@ function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; 
   }
   return (
     <div className="flex flex-col gap-4 px-3 py-3 sm:flex-row sm:items-start sm:justify-between sm:px-4">
-      <div className="min-w-0 flex-1 space-y-3">
-        <div>
-          <p className="text-sm font-medium text-fg">临时配对链接</p>
-          <p className="text-2xs text-muted">扫码或复制链接到另一台设备 · {countdown?.text} 后失效</p>
+      <div className="min-w-0 flex-1 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-medium text-fg">临时配对链接</p>
+            <p className="text-2xs text-muted">扫码或复制链接到另一台设备 · {countdown?.text} 后失效</p>
+          </div>
+          {endpoints.length > 1 && (
+            <Select
+              aria-label="配对地址"
+              className="h-7 max-w-[260px] py-0 text-2xs"
+              value={activeUrl}
+              onChange={setPickedUrl}
+              options={endpoints.map((ep) => ({ value: ep.url, label: `${ep.label} · ${ep.url}` }))}
+            />
+          )}
         </div>
         <div className="font-mono text-lg tracking-[0.15em] text-fg">{pairing.code}</div>
         <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
           <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{link}</code>
           <CopyButton text={link} />
         </div>
+        {hostedLink && (
+          <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+            <span className="shrink-0 text-[10px] font-medium text-muted">网页直连</span>
+            <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{hostedLink}</code>
+            <CopyButton text={hostedLink} />
+          </div>
+        )}
         <button className="text-action" onClick={() => void create()} disabled={readOnly}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
       </div>
-      <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={link} label="配对二维码" /></div>
+      <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={hostedLink ?? link} label="配对二维码" /></div>
     </div>
   );
 }
 
-/** 临时局域网共享与配对区：自动选择可用 AI 服务端，多台服务端时可切换；inline 时嵌入折叠块，不再自带分区标题 */
+/** 局域网与直连共享区：支持局域网、Tailscale HTTPS、自定义直连地址、SSH 隧道与临时配对 */
 export function LanSharingSection({ inline = false }: { inline?: boolean } = {}) {
   const st = useEnrollState();
   const { connections } = useDevices();
@@ -1569,19 +1938,76 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
   const generation = conn?.generation;
   const [network, setNetwork] = useState<NetworkAccess | null>(null);
   const [sessions, setSessions] = useState<AuthSession[] | null>(null);
+  const [sshTunnels, setSshTunnels] = useState<SshTunnelInfo[]>([]);
+  const [directInput, setDirectInput] = useState("");
+  const [savingDirect, setSavingDirect] = useState(false);
+  const [togglingTs, setTogglingTs] = useState(false);
   const loadSessions = () => client?.authSessions().then(setSessions, () => setSessions([]));
+  const loadSsh = () => {
+    if (!conn?.isLocal || isControlOnly() || !client) return setSshTunnels([]);
+    void client.sshTunnels().then((r) => setSshTunnels(r.tunnels ?? []), () => setSshTunnels([]));
+  };
   useEffect(() => {
     if (!online || !client) return;
     setNetwork(null);
     setSessions(null);
     client.network().then(setNetwork, () => setNetwork(null));
+    loadSsh();
     if (!st.account) void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, online, generation, !!st.account]);
   if (!conn || !client) return null;
   const toggleLan = async (lan: boolean) => {
     try {
-      setNetwork(await client.setNetwork(lan));
+      setNetwork(await client.setNetwork({ lan }));
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  };
+  const toggleTailscaleServe = async (enabled: boolean) => {
+    setTogglingTs(true);
+    try {
+      setNetwork(await client.setNetwork({ tailscale_serve: enabled }));
+      toast(enabled ? "已开启 Tailscale HTTPS" : "已关闭 Tailscale HTTPS", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setTogglingTs(false);
+    }
+  };
+  const addDirectUrl = async () => {
+    const raw = directInput.trim();
+    if (!raw || !network) return;
+    setSavingDirect(true);
+    try {
+      const next = [...(network.direct_urls ?? []), raw];
+      setNetwork(await client.setNetwork({ direct_urls: next }));
+      setDirectInput("");
+      toast("已添加直连地址", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setSavingDirect(false);
+    }
+  };
+  const removeDirectUrl = async (target: string) => {
+    if (!network) return;
+    setSavingDirect(true);
+    try {
+      const next = (network.direct_urls ?? []).filter((u) => u !== target);
+      setNetwork(await client.setNetwork({ direct_urls: next }));
+      toast("已移除直连地址", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setSavingDirect(false);
+    }
+  };
+  const stopSsh = async (t: SshTunnelInfo) => {
+    try {
+      await client.deleteSshTunnel(t.id);
+      setSshTunnels((prev) => prev.filter((x) => x.id !== t.id));
+      toast(`已断开 SSH 隧道 ${t.target}`, "ok");
     } catch (e) {
       toast(errText(e), "error");
     }
@@ -1611,7 +2037,7 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
   );
   if (!online) {
     return (
-      shell("临时局域网配对", <>
+      shell("局域网与直连访问", <>
         {phase === "connecting"
           ? <SettingsRow title={<Spinner />} control={inline ? header : undefined} />
           : <SettingsRow title={`${conn.name} 未连接`} description={phase ? PHASE_TEXT[phase] : undefined}
@@ -1621,6 +2047,8 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
   }
   const base = client.base() || (typeof location !== "undefined" ? location.origin : "");
   const pendingRestart = network && network.lan !== network.listening;
+  const ts = network?.tailscale;
+  const canPair = !!network && ((network.lan && network.listening) || (network.endpoints?.length ?? 0) > 0);
   const sessionRows = sessions === null ? <SettingsRow title={<Spinner />} />
     : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
     : sessions.map((s) => (
@@ -1631,14 +2059,78 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
     ));
   return (
     <>
-      {shell("临时局域网配对", <>
+      {shell("局域网与直连访问", <>
         {hostRow}
         <SettingsRow title="局域网访问"
           description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
             : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
           control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
-        {network?.lan && network.listening && (
-          <PairingPanel key={conn.key} client={client} network={network} base={base} readOnly={readOnly} />
+        {ts?.installed && (
+          <SettingsRow
+            title="Tailscale HTTPS"
+            description={
+              ts.serve_active && ts.serve_url
+                ? ts.serve_url
+                : ts.running
+                  ? [ts.magic_dns, ...ts.ips].filter(Boolean).join(" · ") || "Tailscale 运行中"
+                  : "Tailscale 未运行"
+            }
+            control={
+              <>
+                {togglingTs && <Spinner />}
+                <Switch
+                  checked={ts.serve_active}
+                  disabled={!ts.running || togglingTs || readOnly}
+                  onChange={(v) => void toggleTailscaleServe(v)}
+                  label="Tailscale HTTPS"
+                />
+              </>
+            }
+          />
+        )}
+        <SettingsRow
+          title="自定义直连地址"
+          description="反代域名、公网 HTTPS 或 VPN 直连地址；同账号设备将优先直连，失败自动回退云中继"
+        >
+          {(network?.direct_urls?.length ?? 0) > 0 && (
+            <div className="mt-2 flex flex-col gap-1.5">
+              {network!.direct_urls!.map((u) => (
+                <div key={u} className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+                  <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">{u}</code>
+                  <button type="button" className="text-action text-danger" disabled={savingDirect || readOnly} onClick={() => void removeDirectUrl(u)}>移除</button>
+                </div>
+              ))}
+            </div>
+          )}
+          <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); void addDirectUrl(); }}>
+            <input
+              className="input min-w-0 flex-1 font-mono text-2xs"
+              aria-label="自定义直连地址"
+              placeholder="https://agent.example.com"
+              value={directInput}
+              disabled={savingDirect || readOnly}
+              onChange={(e) => setDirectInput(e.target.value)}
+              spellCheck={false}
+              autoCapitalize="off"
+            />
+            <button type="submit" className="btn-outline" disabled={savingDirect || readOnly || !directInput.trim()}>
+              {savingDirect ? <Spinner /> : "添加"}
+            </button>
+          </form>
+        </SettingsRow>
+        {sshTunnels.length > 0 && (
+          <>
+            <div className="bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">SSH 隧道</div>
+            {sshTunnels.map((t) => (
+              <EnvironmentRow key={t.id} icon={<Terminal />} dot={t.status === "running" ? "online" : "offline"}
+                label={t.label} subtitle={`${t.target} → ${t.local_url}`}>
+                <button type="button" className="text-action text-danger" onClick={() => void stopSsh(t)}>断开</button>
+              </EnvironmentRow>
+            ))}
+          </>
+        )}
+        {canPair && (
+          <PairingPanel key={conn.key} client={client} network={network!} base={base} readOnly={readOnly} />
         )}
         {inline && !st.account && (
           <>

@@ -6,7 +6,7 @@ import "./index.css";
 import Gate, { detectMode, type GateIntents } from "./Gate";
 import { installPlatform, isDesktop } from "./platform";
 import { initTheme } from "./theme";
-import { checkWebBuild, configureAccountRuntime, consumeLegacyActiveDevice, consumePairingHash, hasReplyDrafts, normalizeUserCode, platform } from "./core";
+import { addDevice, checkWebBuild, configureAccountRuntime, consumeLegacyActiveDevice, consumePairingHash, hasReplyDrafts, normalizeUserCode, platform } from "./core";
 import { hasUnsaved } from "./ui";
 
 /**
@@ -83,9 +83,22 @@ async function boot() {
     configureAccountRuntime({ controlOnly: mode === "hosted" || undefined });
   }
   // 打开别的设备给的配对链接（#pair=…）：用配对码换取本页的访问凭据，再把配对码从地址栏和历史里抹掉。
-  // OAuth 回跳（code / state 参数）与云端控制端都不是配对链接，不处理
+  // OAuth 回跳（code / state 参数）不按配对链接处理；云端托管网页支持 ?pair_host=<https_url>#pair=<code> 直连配对
   const oauthReturn = params.has("code") || params.has("state") || /[#&?](?:code|state|access_token)=/.test(location.hash);
-  if (mode !== "hosted" && !oauthReturn && /^#\/?(?:[^#]*&)?pair=/.test(location.hash)) {
+  const pairHost = params.get("pair_host")?.trim() || "";
+  if (mode === "hosted" && pairHost && !oauthReturn && /^#\/?(?:[^#]*&)?pair=/.test(location.hash)) {
+    const pairCode = new URLSearchParams(location.hash.replace(/^#\/?/, "")).get("pair") ?? "";
+    params.delete("pair_host");
+    const rest = params.toString();
+    history.replaceState(null, "", location.pathname + (rest ? "?" + rest : ""));
+    if (pairCode) {
+      try {
+        await addDevice(pairHost, pairCode.toUpperCase(), { label: `${navigator.platform || "浏览器"} · 浏览器` });
+      } catch {
+        intents.pairError = "配对码无效、已过期或目标地址不可达";
+      }
+    }
+  } else if (mode !== "hosted" && !oauthReturn && /^#\/?(?:[^#]*&)?pair=/.test(location.hash)) {
     const pairHash = location.hash;
     history.replaceState(null, "", location.pathname + location.search);
     try {

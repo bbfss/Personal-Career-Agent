@@ -28,7 +28,7 @@ import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
-import { connectTunnel } from "./tunnel/transport";
+import { connectBestTunnel } from "./tunnel/transport";
 
 /** 会话判定：unknown 尚未校验；ok 已登录；unauthorized 明确 401（未登录）；error 网络或 5xx（不清除既有登录态） */
 export type SessionStatus = "unknown" | "ok" | "unauthorized" | "error";
@@ -208,6 +208,7 @@ const enrollmentTab = () => currentTabId ??= crypto.randomUUID();
 let room: AccountRoom | undefined, trusted: Awaited<ReturnType<typeof verifyFleet>> | undefined;
 let reportedSelfFor: string | undefined;
 const liveTabsByKey = new Map<string, Set<string>>();
+const presenceHintsByFp = new Map<string, CloudDevice["route_hints"]>();
 const commitments = new Map<string, { request: EnrollRequest; nonce: string }>();
 const pinChallenges = new Map<string, { request: EnrollRequest; pin: string; nonce: string; scopes: CloudScope[] }>();
 const resolving = new Set<string>();
@@ -219,6 +220,7 @@ function clearSession() {
   currentTabId = undefined;
   reportedSelfFor = undefined;
   liveTabsByKey.clear();
+  presenceHintsByFp.clear();
   pinChallenges.clear();
   sessionEpoch++;
   commitments.clear();
@@ -335,7 +337,8 @@ async function installTunnel(account: string, epoch: number) {
       const msg = (event as CustomEvent).detail;
       if (event.type === "presence.snapshot") {
         liveTabsByKey.clear();
-        const eps = (msg.endpoints ?? []) as { fp: string; key_fp?: string }[];
+        presenceHintsByFp.clear();
+        const eps = (msg.endpoints ?? []) as { fp: string; key_fp?: string; route_hints?: CloudDevice["route_hints"] }[];
         for (const e of eps) {
           const kfp = e.key_fp ?? e.fp;
           let tabs = liveTabsByKey.get(kfp);
@@ -344,6 +347,7 @@ async function installTunnel(account: string, epoch: number) {
             liveTabsByKey.set(kfp, tabs);
           }
           tabs.add(e.fp);
+          if (Array.isArray(e.route_hints)) presenceHintsByFp.set(kfp, e.route_hints);
         }
       } else {
         const keyFp: string = msg.key_fp ?? msg.fp;
@@ -354,17 +358,22 @@ async function installTunnel(account: string, epoch: number) {
             liveTabsByKey.set(keyFp, tabs);
           }
           tabs.add(msg.fp);
+          if (Array.isArray(msg.route_hints)) presenceHintsByFp.set(keyFp, msg.route_hints);
         } else {
           const tabs = liveTabsByKey.get(keyFp);
           if (tabs) {
             tabs.delete(msg.fp);
-            if (tabs.size === 0) liveTabsByKey.delete(keyFp);
+            if (tabs.size === 0) {
+              liveTabsByKey.delete(keyFp);
+              presenceHintsByFp.delete(keyFp);
+            }
           }
         }
       }
       const devices = state.devices.map((d) => ({
         ...d,
         online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0,
+        route_hints: presenceHintsByFp.get(d.endpoint_fp) ?? d.route_hints,
       }));
       const endpoints = applyRoomPresenceToEndpoints(state.endpoints, devices);
       patch({ devices, endpoints, presenceReady: event.type === "presence.snapshot" || state.presenceReady });
@@ -416,30 +425,40 @@ async function installTunnel(account: string, epoch: number) {
     if (!snapshot) throw Error("Fleet unavailable");
     const to = await fingerprint(d.public_key);
     if (to !== d.endpoint_fp) throw Error("Directory identity mismatch");
-    return connectTunnel(connection, to, account, d.device_id, id, snapshot.head, async (pub, peerHead) => {
-      if (!Number.isSafeInteger(peerHead?.seq) || peerHead.seq < 0 || !/^([0-9a-f]{64})$/.test(peerHead.hash))
-        throw Error("Invalid peer fleet head");
-      if (peerHead.seq > snapshot.head.seq) {
-        await refreshDirectory();
-      }
-      if (
-        currentAccount() !== account ||
-        !trusted ||
-        trusted.hashes[peerHead.seq] !== peerHead.hash ||
-        peerHead.seq < 0
-      )
-        throw Error("Fleet fork");
-      const member = trusted.members.get(pub),
-        self = trusted.members.get(id.pub);
-      if (
-        pub !== d.public_key ||
-        member?.subject.device_id !== d.device_id ||
-        !self ||
-        !(self.targets === "*" || self.targets.includes(d.device_id))
-      )
-        throw Error("Untrusted endpoint");
-      return trusted.head;
-    }).catch((e) => {
+    return connectBestTunnel(
+      connection,
+      to,
+      account,
+      d.device_id,
+      id,
+      snapshot.head,
+      async (pub, peerHead) => {
+        if (!Number.isSafeInteger(peerHead?.seq) || peerHead.seq < 0 || !/^([0-9a-f]{64})$/.test(peerHead.hash))
+          throw Error("Invalid peer fleet head");
+        if (peerHead.seq > snapshot.head.seq) {
+          await refreshDirectory();
+        }
+        if (
+          currentAccount() !== account ||
+          !trusted ||
+          trusted.hashes[peerHead.seq] !== peerHead.hash ||
+          peerHead.seq < 0
+        )
+          throw Error("Fleet fork");
+        const member = trusted.members.get(pub),
+          self = trusted.members.get(id.pub);
+        if (
+          pub !== d.public_key ||
+          member?.subject.device_id !== d.device_id ||
+          !self ||
+          !(self.targets === "*" || self.targets.includes(d.device_id))
+        )
+          throw Error("Untrusted endpoint");
+        return trusted.head;
+      },
+      presenceHintsByFp.get(d.endpoint_fp) ?? d.route_hints ?? [],
+      { pageOrigin: platform().origin },
+    ).catch((e) => {
       if (epoch === sessionEpoch) patch({ error: String(e) });
       throw e;
     });

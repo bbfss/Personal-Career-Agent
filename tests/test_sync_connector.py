@@ -1303,3 +1303,110 @@ def test_room_notice_transient_http_error_does_not_crash_message_loop(tmp_path, 
 
     asyncio.run(asyncio.wait_for(run(), 10))
 
+
+def test_direct_hint_kind_ranking_route_header_and_upgrade(tmp_path, monkeypatch):
+    """_connect_direct_hints 支持 direct/tailscale/lan 并按速率排序，/api/peers 返回 X-PCA-Route-Kind 且支持房内后台升级直连。"""
+
+    async def run():
+        async with app_at(tmp_path / "host", monkeypatch) as host_app, app_at(tmp_path / "vps", monkeypatch) as vps_app:
+            host, vps = host_app.state.pca.connector, vps_app.state.pca.connector
+            host.cloud.update(account_id="acc-1", access_token="tok-h")
+            vps.cloud.update(account_id="acc-1", access_token="tok-v")
+            g = host.entry("genesis", host.subject, ["read", "operate"])
+            host.fleet.verify_and_append([g])
+            a = host.entry("add", vps.subject, ["read", "operate"])
+            host.fleet.verify_and_append([a])
+            vps.fleet.verify_and_append([g, a])
+
+            # 1. Verify hint normalization accepts direct + tailscale + lan and ranks lan < tailscale < direct
+            ranked = host._normalized_direct_hints([
+                {"kind": "direct", "url": "https://vps.example.com/"},
+                {"kind": "tailscale", "url": "https://vps.tail.ts.net"},
+                {"kind": "lan", "url": "http://192.168.1.9:8787"},
+            ])
+            assert ranked == [
+                ("lan", "ws://192.168.1.9:8787/api/tunnel"),
+                ("tailscale", "wss://vps.tail.ts.net/api/tunnel"),
+                ("direct", "wss://vps.example.com/api/tunnel"),
+            ]
+
+            # 2. Live direct tunnel using kind="direct" reports X-PCA-Route-Kind: direct and active_route
+            import socket
+            import uvicorn
+
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.listen(5)
+            config = uvicorn.Config(vps_app, host="127.0.0.1", port=port, lifespan="off", log_level="error")
+            server = uvicorn.Server(config)
+            srv_task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                while not server.started:
+                    await asyncio.sleep(0.02)
+                host.hints[vps.access.public_key] = [{"kind": "direct", "url": f"http://127.0.0.1:{port}"}]
+                transport = httpx.ASGITransport(app=host_app, client=("127.0.0.1", 50000))
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as client:
+                    res = await client.get(f"/api/peers/{vps.access.device_id}/api/env/info")
+                    assert res.status_code == 200
+                    assert res.headers.get("x-pca-route-kind") == "direct"
+                    assert host.active_peer_route(vps.access.public_key)["kind"] == "direct"
+            finally:
+                server.should_exit = True
+                await srv_task
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_ssh_tunnel_validation_access_control_and_cli_pair(tmp_path, monkeypatch):
+    """SSH 隧道参数严格校验防选项注入、仅本机回环可管理，且 CLI pair 生成直连与云端托管配对链接。"""
+    from core.connector import build_ssh_forward_argv, cli, validate_ssh_tunnel_params
+    import pytest
+
+    params = validate_ssh_tunnel_params(target="ubuntu@1.2.3.4", remote_port=8787, local_port=0, ssh_port=2222)
+    argv = build_ssh_forward_argv(ssh_bin="/usr/bin/ssh", local_port=18787, **{k: v for k, v in params.items() if k != "local_port"})
+    assert argv[:4] == ["/usr/bin/ssh", "-N", "-T", "-o"]
+    assert "-L" in argv and "127.0.0.1:18787:127.0.0.1:8787" in argv
+    assert argv[-2:] == ["--", "ubuntu@1.2.3.4"]
+
+    for bad_target in ("-oProxyCommand=id", "user@host;id", "user@host foo", ""):
+        with pytest.raises(ValueError):
+            validate_ssh_tunnel_params(target=bad_target)
+    with pytest.raises(ValueError):
+        validate_ssh_tunnel_params(target="user@host", remote_port=70000)
+
+    async def run():
+        async with app_at(tmp_path / "node", monkeypatch) as app:
+            c = app.state.pca.connector
+            # Remote client without Bearer -> 401; remote client with valid Bearer -> 403 (loopback-only)
+            code = c.access.create_pairing(SimpleNamespace(scopes=["operate"], expires_in_seconds=None))["code"]
+            tok = c.access.exchange(SimpleNamespace(code=code, client_label="remote", scopes=None))["token"]
+            remote_t = httpx.ASGITransport(app=app, client=("192.0.2.5", 50000))
+            async with httpx.AsyncClient(transport=remote_t, base_url="http://192.0.2.5:8787") as remote_http:
+                assert (await remote_http.get("/api/ssh-tunnels")).status_code == 401
+                assert (await remote_http.get("/api/ssh-tunnels", headers={"Authorization": f"Bearer {tok}"})).status_code == 403
+                assert (await remote_http.post("/api/ssh-tunnels", json={"target": "u@h"}, headers={"Authorization": f"Bearer {tok}"})).status_code == 403
+            local_t = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+            async with httpx.AsyncClient(transport=local_t, base_url="http://127.0.0.1:8787") as local_http:
+                assert (await local_http.get("/api/ssh-tunnels")).json() == {"tunnels": []}
+                assert (await local_http.post("/api/ssh-tunnels", json={"target": "-oBad=1"})).status_code == 400
+
+            # CLI `pair` emits both direct pairing_url and hosted_pairing_url for HTTPS URLs
+            monkeypatch.setattr("core.connector.print_qr", lambda _text: None)
+            args = SimpleNamespace(
+                action="pair",
+                control_plane=None,
+                url="https://vps.tailnet.ts.net/",
+                tailscale=False,
+                scopes="operate",
+                ttl=3600,
+            )
+            out = await cli(c, args)
+            assert out["url"] == "https://vps.tailnet.ts.net"
+            assert out["pairing_url"].startswith("https://vps.tailnet.ts.net/#pair=")
+            assert out["hosted_pairing_url"].startswith(f"{c.cp}/?pair_host=https%3A%2F%2Fvps.tailnet.ts.net#pair=")
+            assert out["scopes"] == ["read", "operate"]
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+

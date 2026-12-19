@@ -145,7 +145,39 @@ const enc = encodeURIComponent;
 /** 上传文件：浏览器传 File/Blob；RN 传 { uri, name, type } */
 export type Upload = Blob | { uri: string; name: string; type?: string };
 
-export interface NetworkAccess { lan: boolean; listening: boolean; port: number; addresses: string[] }
+export interface NetworkEndpoint { kind: "lan" | "tailscale" | "direct"; url: string; label: string; https: boolean }
+export interface TailscaleStatus {
+  installed: boolean;
+  running: boolean;
+  magic_dns: string | null;
+  ips: string[];
+  https_enabled: boolean;
+  serve_active: boolean;
+  serve_url: string | null;
+}
+export interface NetworkAccess {
+  lan: boolean;
+  listening: boolean;
+  port: number;
+  addresses: string[];
+  direct_urls?: string[];
+  tailscale?: TailscaleStatus;
+  endpoints?: NetworkEndpoint[];
+}
+export interface NetworkUpdate { lan?: boolean; direct_urls?: string[]; tailscale_serve?: boolean }
+export interface SshTunnelInfo {
+  id: string;
+  target: string;
+  ssh_port: number;
+  remote_port: number;
+  local_port: number;
+  local_url: string;
+  label: string;
+  device_id?: string | null;
+  device_name?: string | null;
+  status: "running" | "stopped";
+  error?: string | null;
+}
 export interface PairingCode { code: string; scopes: string[]; expires_at: number }
 export interface AuthSession { id: string; client_label: string; scopes: string[]; created_at: number; last_used_at: number }
 
@@ -250,7 +282,12 @@ export function createApiClient(options: ClientOptions) {
   const api = {
     envInfo: () => req<EnvInfo>("GET", "/api/env/info"),
     network: () => req<NetworkAccess>("GET", "/api/env/network"),
-    setNetwork: (lan: boolean) => req<NetworkAccess>("PUT", "/api/env/network", { lan }),
+    setNetwork: (patch: boolean | NetworkUpdate) =>
+      req<NetworkAccess>("PUT", "/api/env/network", typeof patch === "boolean" ? { lan: patch } : patch),
+    sshTunnels: () => req<{ tunnels: SshTunnelInfo[] }>("GET", "/api/ssh-tunnels"),
+    createSshTunnel: (body: { target: string; remote_port?: number; local_port?: number; ssh_port?: number; identity_file?: string; label?: string }) =>
+      req<SshTunnelInfo>("POST", "/api/ssh-tunnels", body),
+    deleteSshTunnel: (id: string) => req<null>("DELETE", `/api/ssh-tunnels/${enc(id)}`),
     createPairing: (scopes?: DeviceScope[]) => req<PairingCode>("POST", "/api/auth/pairings", scopes && { scopes }),
     authSession: () => req<{session_id: string | null; scopes: DeviceScope[]}>("GET", "/api/auth/session"),
     authSessions: () => req<AuthSession[]>("GET", "/api/auth/sessions"),

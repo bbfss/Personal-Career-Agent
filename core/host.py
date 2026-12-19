@@ -174,6 +174,7 @@ def create_remote_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-PCA-Route-Kind", "X-PCA-Unconfirmed-Mutation"],
     )
 
     @app.middleware("http")

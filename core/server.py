@@ -745,7 +745,8 @@ def create_app() -> FastAPI:
 
     # 任意来源都可跨域，但外来来源拿不到 loopback 免鉴权（见 access.authorize），只能凭 Bearer。
     app.add_middleware(DeviceCORS, allow_origin_regex=r".*",
-                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+                       expose_headers=["X-PCA-Route-Kind", "X-PCA-Unconfirmed-Mutation"])
 
     # ---- 工具函数 ----
     def ctx(actor: str = "agent", contact_id: str | None = None) -> ToolContext:
