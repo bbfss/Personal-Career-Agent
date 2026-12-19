@@ -61,6 +61,28 @@ export function loadIdentity(account: string) {
   }
   return pending;
 }
+/** 写入或替换本浏览器对指定账号的持久化 Ed25519 身份（用于远程设备批准登录后绑定已获批公钥） */
+export async function saveIdentity(account: string, identity: Identity): Promise<void> {
+  identities.set(account, Promise.resolve(identity));
+  if (typeof indexedDB === "undefined") return;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open("pca-fleet-keys", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("identities");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("identities", "readwrite");
+      tx.objectStore("identities").put(identity, account);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
 async function persistentIdentity(account: string): Promise<Identity> {
   if (typeof indexedDB === "undefined") return generateKey("Ed25519");
   const db = await new Promise<IDBDatabase>((resolve, reject) => {

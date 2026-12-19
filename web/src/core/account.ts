@@ -25,7 +25,7 @@ import { localBase, localTokenHeaders } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory, syncDirectoryPresence, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
-import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
+import { b64, fingerprint, generateKey, hex, loadIdentity, raw, saveIdentity, sha, sign, type Identity } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectBestTunnel } from "./tunnel/transport";
@@ -184,6 +184,103 @@ export async function verifyEmailOtp(email: string, challenge_id: string, code: 
   });
   return refreshDirectory();
 }
+export interface PushLoginSession {
+  request_id: string;
+  poll_token: string;
+  expires_at: number;
+  head_seq: number;
+  head_hash: string;
+}
+export interface PushLoginStatus {
+  status: "pending" | "approved" | "denied" | "expired";
+  expires_at: number;
+  head_seq: number;
+  head_hash: string;
+  challenge_nonce: string | null;
+  challenge_mode: "pin6" | "qr" | null;
+  approver_public_key: string | null;
+  verify_attempts: number;
+  response_pending: boolean;
+}
+const pendingPushKeys = new Map<string, Identity>();
+export async function startPushLogin(email: string, name?: string): Promise<PushLoginSession> {
+  if (desktop()) {
+    return api<PushLoginSession>("POST", "/api/account/push/start", { email });
+  }
+  const candidate = await generateKey("Ed25519");
+  const res = await api<PushLoginSession>("POST", "/api/auth/push/start", {
+    email,
+    public_key: candidate.pub,
+    kind: "client",
+    name: name || detectWebLabel(),
+    platform: "web",
+  });
+  pendingPushKeys.set(res.request_id, candidate);
+  return res;
+}
+export async function pollPushLogin(request_id: string, poll_token: string): Promise<PushLoginStatus> {
+  const path = desktop() ? "/api/account/push/status" : "/api/auth/push/status";
+  return api<PushLoginStatus>("POST", path, { request_id, poll_token });
+}
+export async function respondPushLogin(
+  sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">,
+  pin: string,
+  status: PushLoginStatus,
+): Promise<{ ok: boolean; attempt: number }> {
+  if (!/^[0-9]{6}$/.test(pin)) throw Error("请输入 6 位数字");
+  if (desktop()) {
+    return api<{ ok: boolean; attempt: number }>("POST", "/api/account/push/respond", {
+      request_id: sessionInfo.request_id,
+      poll_token: sessionInfo.poll_token,
+      pin,
+    });
+  }
+  const candidate = pendingPushKeys.get(sessionInfo.request_id);
+  if (
+    !candidate ||
+    !status.challenge_nonce ||
+    !status.approver_public_key ||
+    status.challenge_mode !== "pin6"
+  ) {
+    throw Error("No trusted enrollment challenge");
+  }
+  const attempt = (status.verify_attempts ?? 0) + 1;
+  const tag = await computePin6Tag(
+    sessionInfo.request_id,
+    candidate.pub,
+    status.approver_public_key,
+    { seq: status.head_seq, hash: status.head_hash },
+    status.challenge_nonce,
+    pin,
+  );
+  return api<{ ok: boolean; attempt: number }>("POST", "/api/auth/push/respond", {
+    request_id: sessionInfo.request_id,
+    poll_token: sessionInfo.poll_token,
+    pin_tag: b64(tag),
+    attempt,
+    sig: await sign(candidate.privateKey, ...pin6SigParts(sessionInfo.request_id, status.challenge_nonce, attempt, tag)),
+  });
+}
+export async function claimPushLogin(sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">) {
+  if (desktop()) {
+    await api("POST", "/api/account/push/claim", {
+      request_id: sessionInfo.request_id,
+      poll_token: sessionInfo.poll_token,
+    });
+    return refreshDirectory();
+  }
+  const candidate = pendingPushKeys.get(sessionInfo.request_id);
+  if (!candidate) throw Error("INVALID_PUSH_SESSION");
+  const sig = await sign(candidate.privateKey, `pca-push-claim-v1:${sessionInfo.request_id}`);
+  const res = await api<{ ok: boolean; account: CloudAccount }>("POST", "/api/auth/push/claim", {
+    request_id: sessionInfo.request_id,
+    poll_token: sessionInfo.poll_token,
+    sig,
+  });
+  await saveIdentity(res.account.id, candidate);
+  pendingPushKeys.delete(sessionInfo.request_id);
+  return refreshDirectory();
+}
 export async function startOAuthLogin(
   provider: Exclude<ProviderId, "email">,
   intent: "login" | "link" = "login",
@@ -222,6 +319,7 @@ function clearSession() {
   liveTabsByKey.clear();
   presenceHintsByFp.clear();
   pinChallenges.clear();
+  pendingPushKeys.clear();
   sessionEpoch++;
   commitments.clear();
   room?.close();

@@ -1,11 +1,12 @@
 // 认证门：在挂载工作台之前决议登录 / 入组 / 配对状态。未通过时只渲染独立页壳，
 // 不挂侧栏、底部导航、快速跳转与 Service Worker；工作台（App）在 ready 后才懒加载。
-import { Check, Mail, Monitor, Server } from "lucide-react";
+import { ArrowLeft, Check, Mail, Monitor, RefreshCw, Server, Smartphone } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  approveDeviceCode, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
-  lookupDeviceCode, normalizeUserCode, parsePairing, platform, refreshDirectory, retryDevice, sendEmailOtp, setDesktopRole, startDevices, startOAuthLogin,
-  useAccount, useConn, useDesktopHostState, verifyEmailOtp, type DesktopPermissionTarget, type DesktopRole, type DevicePhase, type EnvInfo, type SessionStatus,
+  approveDeviceCode, claimPushLogin, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
+  lookupDeviceCode, normalizeUserCode, parsePairing, platform, pollPushLogin, refreshDirectory, respondPushLogin, retryDevice, sendEmailOtp, setDesktopRole,
+  startDevices, startOAuthLogin, startPushLogin, useAccount, useConn, useDesktopHostState, verifyEmailOtp,
+  type DesktopPermissionTarget, type DesktopRole, type DevicePhase, type EnvInfo, type PushLoginSession, type PushLoginStatus, type SessionStatus,
 } from "./core";
 import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
@@ -386,13 +387,34 @@ export function OAuthButtons({ ids, intent }: { ids: OAuthId[]; intent: "login" 
       setBusy(null);
     }
   };
+  if (intent === "login") {
+    return (
+      <div className="flex flex-col gap-2">
+        {ids.map((id) => {
+          const Icon = PROVIDER[id].icon;
+          return (
+            <button
+              key={id}
+              type="button"
+              className="btn-outline h-11 w-full justify-center gap-2.5 rounded-xl px-4 text-sm font-medium"
+              disabled={!!busy}
+              onClick={() => void go(id)}
+            >
+              {busy === id ? <Spinner /> : <Icon />}
+              <span className="truncate">使用 {PROVIDER[id].name} 继续</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
   return (
     <div className={cx("grid gap-1.5", ids.length >= 3 ? "grid-cols-3" : ids.length === 2 ? "grid-cols-2" : "grid-cols-1")}>
       {ids.map((id) => {
         const Icon = PROVIDER[id].icon;
         return (
           <button key={id} type="button" className="btn-outline h-10 min-w-0 justify-center gap-1.5 px-1.5" disabled={!!busy} onClick={() => void go(id)}>
-            {busy === id ? <Spinner /> : <Icon />}<span className="truncate">{PROVIDER[id].name}{intent === "login" ? " 登录" : ""}</span>
+            {busy === id ? <Spinner /> : <Icon />}<span className="truncate">{PROVIDER[id].name}</span>
           </button>
         );
       })}
@@ -400,28 +422,449 @@ export function OAuthButtons({ ids, intent }: { ids: OAuthId[]; intent: "login" 
   );
 }
 
-/** 登录方式列表 + 邮箱验证码；外层卡片由调用方提供 */
+const VALID_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const VALID_ALIAS_RE = /^[a-z0-9._-]{2,64}$/i;
+
+/** ChatGPT 风格统一登录流：1. 邮箱验证码  2. 第三方快捷登录（Google 等） 3. 已登录设备远程推送批准 */
 export function LoginForm({ authError }: { authError?: string }) {
   const p = useProviders();
-  const [error] = useState(() => takeAuthError() || (authError ? accountError(Error(authError)) : ""));
-  const none = p.state === "ready" && !p.oauth.length && !p.email;
+  const [view, setView] = useState<"entry" | "email-otp" | "push-email" | "push-wait">("entry");
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState(() => takeAuthError() || (authError ? accountError(Error(authError)) : ""));
+  const [busy, setBusy] = useState(false);
+
+  // 方式 1：邮箱验证码状态
+  const [challenge, setChallenge] = useState<string | null>(null);
+  const [otpCode, setOtpCode] = useState("");
+  const [cooldown, setCooldown] = useState(0);
+
+  // 方式 3：已登录设备远程推送批准状态
+  const [pushSession, setPushSession] = useState<PushLoginSession | null>(null);
+  const [pushStatus, setPushStatus] = useState<PushLoginStatus | null>(null);
+  const [pinInput, setPinInput] = useState("");
+  const [pinAttempt, setPinAttempt] = useState<number | null>(null);
+  const [waitingChallengeHint, setWaitingChallengeHint] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const claimingRef = useRef(false);
+  const pushRunIdRef = useRef(0);
+
+  useEffect(() => {
+    if (!cooldown) return;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
+
+  const sendOtp = async (raw = email) => {
+    const addr = raw.trim();
+    if (!VALID_EMAIL_RE.test(addr) && !VALID_ALIAS_RE.test(addr)) {
+      setError("请输入有效的邮箱地址");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const r = await sendEmailOtp(addr, "login");
+      if (r.direct_login) return;
+      setChallenge(r.challenge_id ?? null);
+      setOtpCode("");
+      setCooldown(r.cooldown ?? 60);
+      setView("email-otp");
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const verifyOtp = async (value = otpCode) => {
+    if (!challenge) return;
+    if (!new RegExp(`^\\d{${OTP_LEN}}$`).test(value)) {
+      setError(`请输入 ${OTP_LEN} 位数字验证码`);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await verifyEmailOtp(email.trim(), challenge, value);
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const beginPush = async (raw = email) => {
+    const addr = raw.trim();
+    if (!VALID_EMAIL_RE.test(addr)) {
+      setView("push-email");
+      setError(addr ? "请输入有效的邮箱地址" : "");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setWaitingChallengeHint(false);
+    setPinInput("");
+    setPinAttempt(null);
+    claimingRef.current = false;
+    const runId = ++pushRunIdRef.current;
+    try {
+      const sess = await startPushLogin(addr, browserLabel());
+      if (runId !== pushRunIdRef.current) return;
+      setPushSession(sess);
+      setPushStatus({
+        status: "pending",
+        expires_at: sess.expires_at,
+        head_seq: sess.head_seq,
+        head_hash: sess.head_hash,
+        challenge_nonce: null,
+        challenge_mode: null,
+        approver_public_key: null,
+        verify_attempts: 0,
+        response_pending: false,
+      });
+      setView("push-wait");
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const finishPushClaim = async (sess: PushLoginSession, runId: number) => {
+    if (claimingRef.current || runId !== pushRunIdRef.current) return;
+    claimingRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await claimPushLogin(sess);
+    } catch (e) {
+      if (runId !== pushRunIdRef.current) return;
+      claimingRef.current = false;
+      setError(accountError(e));
+    } finally {
+      if (runId === pushRunIdRef.current) setBusy(false);
+    }
+  };
+
+  const syncPushStatus = async (sess: PushLoginSession, runId = pushRunIdRef.current): Promise<PushLoginStatus | null> => {
+    try {
+      const st = await pollPushLogin(sess.request_id, sess.poll_token);
+      if (runId !== pushRunIdRef.current) return null;
+      setPushStatus(st);
+      if (st.status === "approved") {
+        void finishPushClaim(sess, runId);
+      } else if (st.status === "denied") {
+        setPinAttempt(null);
+        setError(st.verify_attempts >= 3 ? "验证码错误次数过多，请重新发起" : "登录请求已被已登录设备拒绝");
+      } else if (st.status === "expired") {
+        setPinAttempt(null);
+        setError("登录请求已过期，请重新发起");
+      }
+      return st;
+    } catch (e) {
+      if (runId !== pushRunIdRef.current) return null;
+      const statusCode = (e as { status?: number })?.status;
+      if (statusCode === 404) {
+        setPushStatus((prev) => (prev ? { ...prev, status: "expired" } : prev));
+        setError(accountError(e));
+      }
+      return null;
+    }
+  };
+
+  // 方式 3 等待期间定时轮询审批与验证状态
+  useEffect(() => {
+    if (view !== "push-wait" || !pushSession || pushStatus?.status !== "pending") return;
+    const t = setInterval(() => void syncPushStatus(pushSession), 2500);
+    return () => clearInterval(t);
+  }, [view, pushSession, pushStatus?.status]);
+
+  // 检测已登录设备拒绝错误验证码后自动恢复输入
+  useEffect(() => {
+    if (
+      pinAttempt !== null &&
+      pushStatus &&
+      pushStatus.status === "pending" &&
+      pushStatus.verify_attempts >= pinAttempt &&
+      !pushStatus.response_pending
+    ) {
+      setPinAttempt(null);
+      setPinInput("");
+      setError(`验证码错误（还可重试 ${Math.max(0, 3 - pushStatus.verify_attempts)} 次）`);
+    }
+  }, [pinAttempt, pushStatus]);
+
+  // 批准方刚下发 challenge_nonce 时自动清除“尚未批准”提示
+  useEffect(() => {
+    if (pushStatus?.challenge_nonce && waitingChallengeHint) {
+      setWaitingChallengeHint(false);
+      setError("");
+    }
+  }, [pushStatus?.challenge_nonce, waitingChallengeHint]);
+
+  const submitPushPin = async (digits: string) => {
+    if (digits.length !== 6 || !pushSession || busy || pinAttempt !== null) return;
+    setBusy(true);
+    setError("");
+    setWaitingChallengeHint(false);
+    try {
+      let currentStatus = pushStatus;
+      if (!currentStatus?.challenge_nonce) {
+        currentStatus = await syncPushStatus(pushSession);
+      }
+      if (!currentStatus || currentStatus.status !== "pending") return;
+      if (!currentStatus.challenge_nonce || currentStatus.challenge_mode !== "pin6") {
+        setWaitingChallengeHint(true);
+        setError("已登录设备尚未生成验证码，请先在已登录设备上点击「批准」");
+        return;
+      }
+      const r = await respondPushLogin(pushSession, digits, currentStatus);
+      setPinAttempt(r.attempt);
+      setPushStatus((prev) => (prev ? { ...prev, verify_attempts: r.attempt, response_pending: true } : prev));
+      void syncPushStatus(pushSession);
+    } catch (e) {
+      setError(accountError(e));
+      setPinInput("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resetToEntry = () => {
+    pushRunIdRef.current++;
+    setView("entry");
+    setChallenge(null);
+    setOtpCode("");
+    setPushSession(null);
+    setPushStatus(null);
+    setPinInput("");
+    setPinAttempt(null);
+    setWaitingChallengeHint(false);
+    claimingRef.current = false;
+    setError("");
+  };
+
+  const showProvidersError = p.state === "error";
+  const showProvidersLoading = p.state === "loading" && !p.oauth.length && !p.email;
+
+  if (view === "email-otp") {
+    return (
+      <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void verifyOtp(); }}>
+        <div className="flex items-center justify-between gap-2 text-2xs text-muted">
+          <span className="min-w-0 truncate">
+            验证码已发送至 <span className="font-medium text-fg">{email.trim()}</span>
+          </span>
+          <button type="button" className="shrink-0 text-primary hover:underline" onClick={resetToEntry}>更换</button>
+        </div>
+        <label className="sr-only" htmlFor="login-otp-code">{OTP_LEN} 位验证码</label>
+        <input
+          id="login-otp-code"
+          className="input h-11 rounded-xl text-center font-mono text-lg tracking-[0.3em]"
+          autoFocus
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          maxLength={OTP_LEN}
+          placeholder={"0".repeat(OTP_LEN)}
+          value={otpCode}
+          onChange={(e) => {
+            const v = e.target.value.replace(/\D/g, "").slice(0, OTP_LEN);
+            setOtpCode(v);
+            setError("");
+            if (v.length === OTP_LEN && !busy) void verifyOtp(v);
+          }}
+        />
+        {import.meta.env.DEV && isMock() && <p className="text-center text-2xs text-faint">演示验证码 12345678</p>}
+        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+        <button type="submit" className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium" disabled={busy || otpCode.length !== OTP_LEN}>
+          {busy ? <Spinner /> : "登录"}
+        </button>
+        <div className="flex items-center justify-between gap-2 text-2xs">
+          <button type="button" className="text-action" disabled={busy || cooldown > 0} onClick={() => void sendOtp()}>
+            {cooldown > 0 ? `重新发送（${cooldown}s）` : "重新发送"}
+          </button>
+          <button type="button" className="text-action" disabled={busy} onClick={() => void beginPush(email)}>
+            改用已登录设备批准
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  if (view === "push-email") {
+    return (
+      <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void beginPush(); }}>
+        <label className="sr-only" htmlFor="push-login-email">邮箱地址</label>
+        <input
+          id="push-login-email"
+          className="input h-11 rounded-xl px-3.5 text-sm"
+          type="email"
+          inputMode="email"
+          autoComplete="username email"
+          autoFocus
+          placeholder="已登录该账号的邮箱地址"
+          value={email}
+          onChange={(e) => {
+            setEmail(e.target.value);
+            setError("");
+          }}
+        />
+        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+        <button type="submit" className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium" disabled={busy || !email.trim()}>
+          {busy ? <Spinner /> : "发送登录请求"}
+        </button>
+        <button type="button" className="text-action inline-flex items-center justify-center gap-1 self-center" onClick={resetToEntry}>
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+          返回其他登录方式
+        </button>
+      </form>
+    );
+  }
+
+  if (view === "push-wait" && pushSession) {
+    const ended = pushStatus?.status === "denied" || pushStatus?.status === "expired";
+    const verifying = pinAttempt !== null || pushStatus?.status === "approved";
+    return (
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2 text-2xs text-muted">
+          <span className="min-w-0 truncate font-medium text-fg">{email.trim()}</span>
+          <button type="button" className="shrink-0 text-primary hover:underline" onClick={resetToEntry}>更换</button>
+        </div>
+        {!ended && (
+          <>
+            <ol className="space-y-1.5 text-sm">
+              <li>1. 在已登录设备右上角弹窗点击「批准」</li>
+              <li>2. 输入对方显示的 6 位验证码</li>
+            </ol>
+            <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); void submitPushPin(pinInput); }}>
+              <input
+                aria-label="6 位验证码"
+                className="input h-11 w-full rounded-xl text-center font-mono text-2xl tracking-[0.3em]"
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                autoComplete="one-time-code"
+                placeholder="000000"
+                maxLength={6}
+                value={pinInput}
+                disabled={busy || verifying}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 6);
+                  setPinInput(digits);
+                  setError("");
+                  setWaitingChallengeHint(false);
+                  if (digits.length === 6) void submitPushPin(digits);
+                }}
+              />
+              <button
+                type="submit"
+                className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium"
+                disabled={busy || verifying || pinInput.length !== 6}
+              >
+                {busy || verifying ? <Spinner /> : "验证并登录"}
+              </button>
+            </form>
+            {verifying ? (
+              <p role="status" className="flex items-center justify-center gap-1.5 text-2xs text-muted">
+                <Spinner className="h-3 w-3" />
+                正在验证并登录…
+              </p>
+            ) : !pushStatus?.challenge_nonce ? (
+              <div role="status" className="flex items-center justify-between gap-2 text-2xs text-muted">
+                <span className="flex items-center gap-1.5">
+                  <Spinner className="h-3 w-3" />
+                  等待已登录设备批准
+                </span>
+                <button
+                  type="button"
+                  className="text-action"
+                  disabled={refreshing}
+                  onClick={() => {
+                    setRefreshing(true);
+                    void syncPushStatus(pushSession).finally(() => setRefreshing(false));
+                  }}
+                >
+                  {refreshing ? "刷新中…" : "刷新"}
+                </button>
+              </div>
+            ) : null}
+          </>
+        )}
+        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+        {ended ? (
+          <div className="flex flex-col gap-2">
+            <button type="button" className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium" disabled={busy} onClick={() => void beginPush(email)}>
+              {busy ? <Spinner /> : <><RefreshCw className="h-4 w-4" aria-hidden />重新发送</>}
+            </button>
+            <button type="button" className="text-action self-center" onClick={resetToEntry}>返回其他登录方式</button>
+          </div>
+        ) : (
+          <button type="button" className="text-action inline-flex items-center justify-center gap-1 self-center" onClick={resetToEntry}>
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+            改用其他登录方式
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  // 主入口（ChatGPT 风格）：邮箱验证码 + 第三方快捷登录 + 已登录设备批准
   return (
-    <>
-      {p.state === "loading" && !p.oauth.length && !p.email && <div className="flex justify-center py-6 text-muted"><Spinner /></div>}
-      {(p.state === "error" || none) && (
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
-          <p className="text-2xs text-muted">{none ? "登录暂未开放" : "无法连接登录服务"}</p>
+    <div className="flex flex-col gap-3">
+      {showProvidersLoading && <div className="flex justify-center py-4 text-muted"><Spinner /></div>}
+      {showProvidersError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl bg-sunken px-3.5 py-2.5">
+          <p className="text-2xs text-muted">无法连接登录服务</p>
           <button type="button" className="text-action" onClick={p.reload}>重试</button>
         </div>
       )}
-      {p.oauth.length > 0 && <OAuthButtons ids={p.oauth} intent="login" />}
-      {p.oauth.length > 0 && p.email && (
-        <div className="flex items-center gap-3 text-2xs text-faint"><span className="h-px flex-1 bg-line" />或<span className="h-px flex-1 bg-line" /></div>
+      {p.email && (
+        <form className="flex flex-col gap-2.5" onSubmit={(e) => { e.preventDefault(); void sendOtp(); }}>
+          <label className="sr-only" htmlFor="login-email">邮箱地址</label>
+          <input
+            id="login-email"
+            className="input h-11 rounded-xl px-3.5 text-sm"
+            type="text"
+            inputMode="email"
+            autoComplete="username email"
+            placeholder="邮箱地址"
+            value={email}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              setError("");
+            }}
+          />
+          <button
+            type="submit"
+            className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium"
+            disabled={busy || !email.trim()}
+          >
+            {busy ? <Spinner /> : "继续"}
+          </button>
+        </form>
       )}
-      {p.email && <EmailOtp intent="login" />}
-      {import.meta.env.DEV && isMock() && p.email && <p className="text-center text-2xs text-faint">演示验证码 12345678</p>}
+      {p.email && (
+        <div className="flex items-center gap-3 text-2xs text-faint">
+          <span className="h-px flex-1 bg-line" />
+          或
+          <span className="h-px flex-1 bg-line" />
+        </div>
+      )}
+      {!showProvidersLoading && !showProvidersError && (
+        <div className="flex flex-col gap-2">
+          {p.oauth.length > 0 && <OAuthButtons ids={p.oauth} intent="login" />}
+          <button
+            type="button"
+            className="btn-outline h-11 w-full justify-center gap-2.5 rounded-xl px-4 text-sm font-medium"
+            disabled={busy}
+            onClick={() => void beginPush()}
+          >
+            <Smartphone className="h-[18px] w-[18px] text-muted" aria-hidden />
+            <span>使用已登录设备批准</span>
+          </button>
+        </div>
+      )}
       {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
-    </>
+    </div>
   );
 }
 
