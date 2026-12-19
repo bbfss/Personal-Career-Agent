@@ -1278,7 +1278,7 @@ def create_app() -> FastAPI:
     @app.get("/api/contacts/{cid}/export")
     def export_messages(cid: str):
         get_doc(cid)
-        labels = {"human": "人工", "agent": "AI", "customer": "骑手" if S.ws.preset == "rider" else "客户", "system": "系统"}
+        labels = {"human": "人工", "agent": "AI", "customer": "骑手" if S.ws.preset == "rider" else "联系人", "system": "系统"}
 
         def stream():
             cursor = 0

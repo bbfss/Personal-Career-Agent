@@ -167,13 +167,31 @@ def general_tool(t: Tool) -> Tool:
     descriptions = {
         "search_wiki": "按关键词检索公司知识库，返回相关文档小节；需要上下文时用 read_wiki 读取完整文档。涉及业务事实、价格、政策或流程时先查再答。",
         "search_chat_history": "按关键词查找聊天记录。对方提到“之前说过”或需要核对以前聊过的信息时用；AI 只可查询当前会话。",
-        "send_message": "所有给对方看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本对方看不到。只发纯文本，禁止 Markdown。首条 pause 为 none，后续可选 none、brief 或 natural。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
+        "send_message": "所有给对方看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本对方看不到。只发纯文本，禁止 Markdown。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
         "send_file": "列出可发送的文件，或向当前对方发送指定文件。对方要资料、或文字说明太长时用；简单问题直接用 send_message 回答。",
+        "send_map_location": "向对方发送结构化地图定位卡片（如门店、办公点或约定见面地点）。需提供地点名称 title，并传入经纬度 longitude/latitude 或已核实的 address（可配合 city 解析坐标）。发送定位后仍需同轮或随后用 send_message 简短说明。支持定位的渠道发原生位置消息，控制台写入带地图链接的本地卡片。",
         "handoff_human": "把当前会话转给人工同事，之后 AI 不再自动回复。仅在对方明确要求人工、投诉或纠纷、要求破例或特殊安排、超出职责或确需人工协调时使用；常规问题缺细节先问清。转人工时必须与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 简短告知对方（如“我让同事跟进下”）；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏掉转人工）。",
         "amap_query": "查询地址、周边设施、距离与出行路线。",
     }
     if t.name not in descriptions:
         return t
+    if t.name == "send_map_location":
+        return replace(
+            t,
+            description=descriptions[t.name],
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "地点名称（如门店名、办公楼名或地标）"},
+                    "address": {"type": "string", "description": "详细地址；未传经纬度时将通过高德地图解析坐标"},
+                    "city": {"type": "string", "description": "可选，所在城市，用于提高地址解析准确度"},
+                    "longitude": {"type": "number", "description": "可选，经度（-180 到 180），与 latitude 成对传入时跳过地址解析"},
+                    "latitude": {"type": "number", "description": "可选，纬度（-90 到 90），与 longitude 成对传入时跳过地址解析"},
+                    "contact_id": {"type": "string", "description": "联系人编号，省略则为当前对话联系人"},
+                },
+                "required": ["title"],
+            },
+        )
     params = deepcopy(t.parameters)
     props = params["properties"]
     for prop in props.values():
@@ -403,7 +421,6 @@ class PluginRegistry:
             if self.preset == "rider" and pid == "knowledge":
                 tools.pop("read_wiki", None)
             if self.preset == "general":
-                tools.pop("send_map_location", None)
                 tools = {n: general_tool(t) for n, t in tools.items()}
             names = {name for other, definitions in self._tools.items() if other != pid for name in definitions}
             duplicates = names.intersection(tools)

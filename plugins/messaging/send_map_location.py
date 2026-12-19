@@ -1,9 +1,11 @@
-"""从岗位资料生成结构化定位，并按会话渠道发送或记录。"""
+"""生成结构化地图定位（支持按岗位编号或通用地点/地址/坐标），并按会话渠道发送或记录。"""
 
 from __future__ import annotations
 
+import math
 from urllib.parse import urlencode
 
+from core.prompt.prompt_data import contact_noun
 from core.tools import ToolContext, ToolError, tool
 
 from ..amap import amap_query
@@ -29,33 +31,77 @@ from ..riders.check_job_available import _parse_loc
     },
     writes=True,
 )
-def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = None) -> dict:
+def send_map_location(
+    ctx: ToolContext,
+    job_id: str | None = None,
+    *,
+    title: str | None = None,
+    address: str | None = None,
+    city: str | None = None,
+    longitude: float | None = None,
+    latitude: float | None = None,
+    contact_id: str | None = None,
+) -> dict:
     cid = resolve_cid(ctx, contact_id)
-    job = next((job for job in ctx.workspace.jobs(actor=ctx.actor) if job.id == job_id), None)
-    if job is None:
-        raise ToolError(f"岗位不存在：{job_id}")
+    subject = contact_noun(ctx.workspace.preset)
+    job = None
+    resolved_job_id: str | None = None
+
+    if job_id is not None and str(job_id).strip():
+        resolved_job_id = str(job_id).strip()
+        job = next((j for j in ctx.workspace.jobs(actor=ctx.actor) if j.id == resolved_job_id), None)
+        if job is None:
+            raise ToolError(f"岗位不存在：{resolved_job_id}")
+        loc_title = str(job.meta.get("company") or job.meta.get("title") or job.id)
+        loc_address = str(job.meta.get("address") or "").strip()
+        coordinates = _parse_loc(job.meta.get("location"))
+        if not _valid_coordinates(coordinates) and loc_address:
+            coordinates = amap_query.geocode(ctx, loc_address, job.meta.get("city"))
+        if not _valid_coordinates(coordinates):
+            raise ToolError("岗位缺少有效坐标，无法生成定位，请核对岗位地址或高德配置")
+    else:
+        loc_title = str(title or "").strip()
+        loc_address = str(address or "").strip()
+        if not loc_title:
+            if loc_address:
+                loc_title = loc_address
+            else:
+                raise ToolError("请提供地点名称（title），并传入经纬度或详细地址（address）")
+        coordinates = None
+        if longitude is not None or latitude is not None:
+            if (
+                longitude is None
+                or latitude is None
+                or isinstance(longitude, bool)
+                or isinstance(latitude, bool)
+            ):
+                raise ToolError("经度（longitude）和纬度（latitude）必须成对提供且为数字")
+            try:
+                lon, lat = float(longitude), float(latitude)
+            except (TypeError, ValueError):
+                raise ToolError("经度（longitude）和纬度（latitude）必须是有效数字")
+            if not (math.isfinite(lon) and math.isfinite(lat)):
+                raise ToolError("经度（longitude）和纬度（latitude）必须是有限数字")
+            coordinates = (lon, lat)
+        elif loc_address:
+            coordinates = amap_query.geocode(ctx, loc_address, str(city or "").strip() or None)
+        if not _valid_coordinates(coordinates):
+            raise ToolError("缺少有效坐标，无法生成定位，请提供经纬度或核对地址与高德配置")
 
     conversation = ctx.store.conversation(cid)
     channel_account_id = ""
     if conversation is None:
         contact = ctx.workspace.client(cid)
         if contact is None:
-            raise ToolError(f"骑手档案不存在：{cid}")
+            raise ToolError(f"{subject}档案不存在：{cid}")
         channel_name = str(contact.meta.get("channel") or "web")
     else:
         channel_name = conversation["channel"]
         channel_account_id = str(conversation.get("channel_account_id") or "").strip()
 
-    title = str(job.meta.get("company") or job.meta.get("title") or job.id)
-    address = str(job.meta.get("address") or "").strip()
-    coordinates = _parse_loc(job.meta.get("location"))
-    if not _valid_coordinates(coordinates) and address:
-        coordinates = amap_query.geocode(ctx, address, job.meta.get("city"))
-    if not _valid_coordinates(coordinates):
-        raise ToolError("岗位缺少有效坐标，无法生成定位，请核对岗位地址或高德配置")
-    longitude, latitude = coordinates
-    location = {"title": title, "address": address, "longitude": longitude, "latitude": latitude}
-    query = urlencode({"position": f"{longitude},{latitude}", "name": title})
+    lon, lat = coordinates
+    location = {"title": loc_title, "address": loc_address, "longitude": lon, "latitude": lat}
+    query = urlencode({"position": f"{lon},{lat}", "name": loc_title})
     map_url = f"https://uri.amap.com/marker?{query}"
 
     if channel_account_id and channel_account_id != "web":
@@ -65,7 +111,11 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
     else:
         channel = ctx.channels.get(channel_name)
     send_location = getattr(channel, "send_location", None)
-    result = {"contact_id": cid, "job_id": job.id, "channel": channel_name, "map_url": map_url}
+    result: dict = {"contact_id": cid, "channel": channel_name, "map_url": map_url}
+    if resolved_job_id is not None:
+        result["job_id"] = resolved_job_id
+    else:
+        result["title"] = loc_title
     if channel_account_id and channel_account_id != "web":
         result["account_id"] = channel_account_id
     if callable(send_location):
@@ -75,11 +125,14 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
         return {**result, "delivery": "channel"}
 
     ctx.store.ensure_conversation(cid, channel=channel_name)
-    text = "\n".join(part for part in (title, address, map_url) if part)
+    text = "\n".join(part for part in (loc_title, loc_address, map_url) if part)
     channel_meta = getattr(ctx.channels.get("web"), "meta", {})
+    msg_meta = {**channel_meta, **location, "map_url": map_url, "delivery": "local"}
+    if resolved_job_id is not None:
+        msg_meta["job_id"] = resolved_job_id
     message = ctx.store.add_message(
         cid, ctx.actor, text, kind="location",
-        meta={**channel_meta, **location, "job_id": job.id, "map_url": map_url, "delivery": "local"},
+        meta=msg_meta,
         turn_version=ctx.turn_version,
     )
     if not message:
