@@ -833,12 +833,15 @@ export async function resumeEnrollPinChallenge(
   return { pin: ch.pin, scopes: ch.scopes, expires_at: request.expires_at };
 }
 export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) {
-  if (desktop())
-    return api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
+  if (desktop()) {
+    const result = await api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
       "POST",
       "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
       { scopes },
     );
+    void refreshDirectory().catch(() => {});
+    return result;
+  }
   const a = await loadIdentity(currentAccount()),
     grant = trusted?.members.get(a.pub);
   const request = state.requests.find((r) => r.id === id);
@@ -870,6 +873,7 @@ export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) 
     mode: "pin6",
   });
   pinChallenges.set(id, { request: { ...request }, pin, nonce, scopes });
+  void refreshDirectory().catch(() => {});
   return { pin, scopes, expires_at: request.expires_at };
 }
 export async function submitEnrollPin(id: string, pin: string) {

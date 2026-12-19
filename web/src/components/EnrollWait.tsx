@@ -3,10 +3,11 @@ import { RefreshCw } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  getEnrollConfirmation, getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, refreshDirectory, submitEnrollRequest, useAccount, useConn,
+  getAccountState, getEnrollConfirmation, getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, refreshDirectory, submitEnrollRequest, useAccount, useConn,
 } from "../core";
+import type { EnrollRequest } from "../core/cp-types";
 import { loadIdentity } from "../core/tunnel/crypto";
-import { href, toast } from "../ui";
+import { href, Spinner, toast } from "../ui";
 
 /** T3 qr-code.tsx 的做法：按行合并深色模块，输出单条 SVG path */
 export const QRCode = memo(function QRCode({ value, size = 168, label = "二维码" }: { value: string; size?: number; label?: string }) {
@@ -150,19 +151,68 @@ export function useSelfKey(): string | null {
 }
 
 export type EnrollPhase = "signed-out" | "loading" | "member" | "waiting" | "bootstrapping";
+
+/** 选择本端待处理入组请求：优先已收到批准方 challenge_nonce 且未过期的请求，避免重复申请时与审批端错配 */
+export function selectOwnEnrollRequest(
+  requests: readonly EnrollRequest[],
+  self: string | null,
+  headHash: string,
+  now = Date.now() / 1000,
+): EnrollRequest | undefined {
+  if (!self) return undefined;
+  const matching = requests.filter(
+    (r) => r.public_key === self && r.status === "pending" && r.head_hash === headHash,
+  );
+  if (!matching.length) return undefined;
+  const reversed = matching.slice().reverse();
+  return (
+    reversed.find((r) => !!r.challenge_nonce && r.expires_at > now) ??
+    reversed.find((r) => r.expires_at > now) ??
+    reversed[0]
+  );
+}
+
+/** 筛选待本端批准的新设备请求：按公钥去重，优先保留本端已发 challenge 的记录或最新请求 */
+export function selectIncomingEnrollRequests(
+  requests: readonly EnrollRequest[],
+  members: readonly { public_key: string }[],
+  requireApproval: boolean,
+  self: string | null,
+  headHash: string,
+  now = Date.now() / 1000,
+): EnrollRequest[] {
+  const filtered = requests.filter(
+    (r) =>
+      r.status === "pending" &&
+      !r.join_mac &&
+      r.head_hash === headHash &&
+      (requireApproval || r.auto_eligible === false) &&
+      (!r.approver_public_key || r.approver_public_key === self) &&
+      !members.some((m) => m.public_key === r.public_key) &&
+      r.expires_at > now,
+  );
+  const byKey = new Map<string, EnrollRequest>();
+  for (const r of filtered) {
+    const prev = byKey.get(r.public_key);
+    const prevChallenged = !!prev?.challenge_nonce && prev.approver_public_key === self;
+    const currChallenged = !!r.challenge_nonce && r.approver_public_key === self;
+    if (!prev || currChallenged || (!prevChallenged && r.created_at >= prev.created_at)) {
+      byKey.set(r.public_key, r);
+    }
+  }
+  return [...byKey.values()];
+}
+
 export function useEnrollState() {
   const s = useAccount();
   const { pub: self, error: selfError } = useSelfIdentity();
   const member = self ? s.members.find((m) => m.public_key === self) : undefined;
-  const own = self ? s.requests.slice().reverse().find((r) => r.public_key === self && r.status === "pending" && r.head_hash === s.fleetHead.hash) : undefined;
+  const now = Date.now() / 1000;
+  const own = selectOwnEnrollRequest(s.requests, self, s.fleetHead.hash, now);
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
   const canApprove = !!member?.scopes.includes("operate");
-  const now = Date.now() / 1000;
   const incoming = canApprove && member?.targets === "*"
-    ? s.requests.filter((r) => r.status === "pending" && !r.join_mac && r.head_hash === s.fleetHead.hash &&
-        (s.requireApproval || r.auto_eligible === false) &&
-        (!r.approver_public_key || r.approver_public_key === self) &&
-        !s.members.some((m) => m.public_key === r.public_key) && r.expires_at > now)
+    ? selectIncomingEnrollRequests(s.requests, s.members, s.requireApproval, self, s.fleetHead.hash, now)
     : [];
   return { ...s, self, selfError, member, own, phase, canApprove, incoming };
 }
@@ -330,8 +380,10 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
     previous?.head_hash === st.fleetHead.hash;
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
+  const [waitingChallengeHint, setWaitingChallengeHint] = useState(false);
   const [submittedAttempt, setSubmittedAttempt] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [slow, setSlow] = useState(false);
   const [legacyConfirm, setLegacyConfirm] = useState<{ qrUri: string; code: string } | null>(null);
   const needsManual = st.requireApproval || own?.auto_eligible === false;
@@ -339,9 +391,16 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
   useEffect(() => {
     setInput("");
     setError("");
+    setWaitingChallengeHint(false);
     setSubmittedAttempt(null);
     setLegacyConfirm(null);
   }, [own?.id]);
+  useEffect(() => {
+    if (own?.challenge_nonce && waitingChallengeHint) {
+      setWaitingChallengeHint(false);
+      setError("");
+    }
+  }, [own?.challenge_nonce, waitingChallengeHint]);
   useEffect(() => {
     if (!own || !isLegacyChallenge) {
       setLegacyConfirm(null);
@@ -382,14 +441,25 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
       setError(`验证码错误（还可重试 ${3 - submittedAttempt} 次）`);
     }
   }, [own, submittedAttempt]);
-  const change = async (value: string) => {
-    const digits = value.replace(/[^0-9]/g, "").slice(0, 6);
-    setInput(digits);
-    setError("");
-    if (digits.length !== 6 || !own || busy) return;
+  const submitCode = async (digits: string) => {
+    if (digits.length !== 6 || !own || busy || submittedAttempt !== null) return;
     setBusy(true);
+    setError("");
+    setWaitingChallengeHint(false);
     try {
-      const r = await submitEnrollPin(own.id, digits);
+      let target: EnrollRequest | undefined = own;
+      if (!target.challenge_nonce) {
+        await refreshDirectory();
+        const latest = getAccountState();
+        target = selectOwnEnrollRequest(latest.requests, st.self, latest.fleetHead.hash);
+      }
+      if (!target?.challenge_nonce) {
+        setWaitingChallengeHint(true);
+        setError("已登录设备尚未生成验证码，请先在已登录设备上点击「批准」");
+        return;
+      }
+      if (target.challenge_mode !== "pin6") return;
+      const r = await submitEnrollPin(target.id, digits);
       setSubmittedAttempt(r.attempt);
       await refreshDirectory();
     } catch (e) {
@@ -397,6 +467,25 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
       setInput("");
     } finally {
       setBusy(false);
+    }
+  };
+  const change = async (value: string) => {
+    const digits = value.replace(/[^0-9]/g, "").slice(0, 6);
+    setInput(digits);
+    setError("");
+    setWaitingChallengeHint(false);
+    if (digits.length !== 6) return;
+    await submitCode(digits);
+  };
+  const manualRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await refreshDirectory();
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setRefreshing(false);
     }
   };
   if (st.revoked && !st.account && !frame) {
@@ -434,23 +523,56 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
   const body = (
     <>
       {needsManual && own && !isLegacyChallenge && (
-        <ol className="space-y-2 text-sm">
-          <li>1. 在已登录设备上点击「允许」并选择权限</li>
-          <li>2. 输入对方显示的 6 位验证码</li>
-        </ol>
-      )}
-      {needsManual && own?.challenge_nonce && !isLegacyChallenge && (
-        <input
-          aria-label="6 位验证码"
-          className="input h-10 w-full text-center font-mono text-2xl tracking-widest"
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          placeholder="000000"
-          maxLength={6}
-          value={input}
-          disabled={busy || submittedAttempt !== null}
-          onChange={(e) => void change(e.target.value)}
-        />
+        <>
+          <ol className="space-y-1.5 text-sm">
+            <li>1. 在已登录设备上点击「批准」</li>
+            <li>2. 输入对方显示的 6 位验证码</li>
+          </ol>
+          <form
+            className="flex flex-col gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitCode(input);
+            }}
+          >
+            <input
+              aria-label="6 位验证码"
+              className="input h-11 w-full text-center font-mono text-2xl tracking-[0.3em]"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              autoComplete="one-time-code"
+              placeholder="000000"
+              maxLength={6}
+              value={input}
+              disabled={busy || submittedAttempt !== null}
+              onChange={(e) => void change(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="btn-primary h-10 w-full justify-center"
+              disabled={busy || submittedAttempt !== null || input.length !== 6}
+            >
+              {busy || submittedAttempt !== null ? <Spinner /> : "验证"}
+            </button>
+          </form>
+          {!own.challenge_nonce && submittedAttempt === null && (
+            <div role="status" className="flex items-center justify-between gap-2 text-2xs text-muted">
+              <span className="flex items-center gap-1.5">
+                <Spinner className="h-3 w-3" />
+                等待已登录设备生成验证码
+              </span>
+              <button
+                type="button"
+                className="text-action"
+                disabled={refreshing}
+                onClick={() => void manualRefresh()}
+              >
+                {refreshing ? "刷新中…" : "刷新"}
+              </button>
+            </div>
+          )}
+        </>
       )}
       {needsManual && isLegacyChallenge && legacyConfirm && (
         <div className="flex flex-col items-center gap-3">

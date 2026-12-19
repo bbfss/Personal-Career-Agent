@@ -552,6 +552,16 @@ export function fleet(app: App) {
       supportsPin6,
     ])
     if (!(await c.get('db').batch(queries)).at(-1)) fail('INVALID_ENROLL_TOKEN')
+    // 同一账号下同一公钥重新发起申请时，作废旧的 pending 请求，避免审批端出现重复弹窗或与新设备错配
+    await c
+      .get('db')
+      .run(
+        "UPDATE enroll_requests SET status='expired',updated_at=? WHERE account_id=? AND public_key=? AND status='pending' AND id!=?",
+        now,
+        account_id,
+        b.public_key,
+        id,
+      )
     await notify(c, account_id, {
       type: 'fleet.enroll_request',
       t: 'fleet.enroll_request',
