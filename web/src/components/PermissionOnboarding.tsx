@@ -255,12 +255,11 @@ export function permissionTitle(guide: DesktopPermissionGuide) {
   return guide.platform === "darwin" ? "开启系统权限" : "运行环境检查";
 }
 
-/** 标题下的一行引导；全部就绪且无需重启时返回空 */
+/** 标题下的一行引导；正常待授权态不叠解释文案，仅在需要重启或 Linux 安装命令时提示 */
 export function permissionLead(guide: DesktopPermissionGuide) {
   if (guide.needsRestart) return "已开启，重启一次即可生效";
   if (guide.ready) return "";
-  if (guide.platform === "darwin") return "点「授权」后按系统提示允许，或在设置里打开开关";
-  if (guide.platform === "win32") return "";
+  if (guide.platform === "darwin" || guide.platform === "win32") return "";
   return "安装缺少的组件后重新检测";
 }
 
@@ -365,7 +364,7 @@ export function DesktopPermissionPanel({
         </div>
       )}
 
-      <ul className="overflow-hidden rounded-lg border border-line/70 bg-panel [&>li+li]:border-t [&>li+li]:border-line/60">
+      <ul className="overflow-hidden rounded-xl border border-line/70 bg-panel [&>li+li]:border-t [&>li+li]:border-line/60">
         {guide.items.map((item, idx) => (
           <PermissionRow
             key={item.key}
@@ -417,7 +416,8 @@ function PermissionRow({
   const done = item.status === "granted";
   const pendingRestart = done && needsRestart && item.key === "screen_recording";
   const name = permissionItemName(item);
-  const use = permissionItemUse(item);
+  // macOS 权限名已自明，不再在行内堆叠解释性备注；Windows / Linux 保留缺包或检测结果等状态信息
+  const use = platformKind === "mac" ? "" : permissionItemUse(item);
 
   const mark = (
     <span
@@ -432,12 +432,12 @@ function PermissionRow({
   );
   const text = (
     <span className="flex min-w-0 flex-1 items-baseline gap-2">
-      <span className="shrink-0 text-[13px] font-medium text-fg">{name}</span>
-      <span className="truncate text-2xs text-faint">{use}</span>
+      <span className="shrink-0 text-sm font-medium text-fg">{name}</span>
+      {use && <span className="truncate text-2xs text-faint">{use}</span>}
     </span>
   );
 
-  // macOS 未授权：整行「授权」，先触发系统提示、必要时再打开设置；Windows / Linux：右侧直达系统设置
+  // macOS 未授权：整行「授权」，自动跳转系统设置并同步弹出底部拖框浮条；Windows / Linux：右侧直达系统设置
   const target = item.settingsTarget;
   const rowClickable = platformKind === "mac" && !done && !!target;
   if (rowClickable) {
@@ -447,7 +447,7 @@ function PermissionRow({
           type="button"
           disabled={disabled}
           onClick={() => onGo(target!)}
-          className="group flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-hover disabled:opacity-60"
+          className="group flex min-h-11 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-hover disabled:opacity-60"
         >
           {mark}
           {text}
@@ -462,7 +462,7 @@ function PermissionRow({
   }
 
   return (
-    <li className="flex items-center gap-3 px-3 py-2.5">
+    <li className="flex min-h-11 items-center gap-3 px-3.5 py-2.5">
       {mark}
       {text}
       {platformKind === "mac" ? (
@@ -499,9 +499,9 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
   const [autoChecked, setAutoChecked] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const perm = useDesktopPermissionGuide({ poll: open });
-  // 正在等待用户处理系统提示（如自动化的「允许/不允许」）的一项：授权后只向前推进一次，避免同一项反复弹提示
+  // 正在等待用户处理系统提示（如自动化的「允许/不允许」）的一项：授权后向前推进一次，避免同一项反复弹提示
   const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
-  const advancing = useRef(false);
+  const advancedFrom = useRef<DesktopPermissionTarget | null>(null);
 
   // 就绪后再「上膛」；就绪前离开（如退出登录）会取消计时
   useEffect(() => {
@@ -548,18 +548,19 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
     if (armed && perm.guide?.needsRestart && !sessionDismissed) setOpen(true);
   }, [armed, perm.guide?.needsRestart, sessionDismissed]);
 
-  // 等待系统提示的那一项刚变为已授权：直接推进到下一项未授权目标，带着它的系统提示继续，不靠浮条拖动
+  // 等待系统提示的那一项刚变为已授权：推进到下一项未授权目标（若底部浮条已开启，由主进程自动切到下一项设置栏目，避免重复跳转）
   useEffect(() => {
-    if (!awaitingTarget || advancing.current) return;
-    const cur = perm.guide?.items.find((i) => i.settingsTarget === awaitingTarget);
+    if (!perm.guide || !awaitingTarget || perm.guide.helperOpen || advancedFrom.current === awaitingTarget) return;
+    const cur = perm.guide.items.find((i) => i.settingsTarget === awaitingTarget);
     if (!cur || cur.status !== "granted") return;
-    advancing.current = true;
+    advancedFrom.current = awaitingTarget;
     setAwaitingTarget(null);
-    const next = perm.guide!.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
+    const next = perm.guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
     if (next?.settingsTarget) void requestTarget(next.settingsTarget);
   }, [perm.guide, awaitingTarget]);
 
   const requestTarget = useCallback(async (target: DesktopPermissionTarget) => {
+    advancedFrom.current = null;
     setAwaitingTarget(target);
     return perm.requestPermission(target);
   }, [perm.requestPermission]);
@@ -612,8 +613,8 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
   else if (!isMac) primary = { label: "重新检测", onClick: () => void recheck(), busy: rechecking };
 
   return (
-    <Modal open={open} onClose={later} title={permissionTitle(guide)} description={lead || undefined} width={420}>
-      <div className="flex flex-col gap-4">
+    <Modal open={open} onClose={later} title={permissionTitle(guide)} description={lead || undefined} width={400}>
+      <div className="flex flex-col gap-3">
         <DesktopPermissionPanel
           guide={guide}
           busyAction={perm.busyAction}
@@ -623,20 +624,24 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
           onOpenSettings={perm.openSettings}
           onRelaunch={relaunch}
         />
-        <div className="flex items-center justify-between gap-2">
+        {primary && (
+          <button
+            type="button"
+            className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium"
+            data-autofocus
+            disabled={primary.busy}
+            onClick={primary.onClick}
+          >
+            {primary.busy ? <Spinner /> : primary.label}
+          </button>
+        )}
+        <div className="flex items-center justify-between gap-2 pt-0.5">
           {!guide.ready ? (
             <button type="button" className="text-action" onClick={dismissForever}>不再提示</button>
           ) : <span />}
-          <div className="flex items-center gap-2">
-            {!(guide.ready && !guide.needsRestart) && (
-              <button type="button" className="btn-ghost" onClick={later}>稍后</button>
-            )}
-            {primary && (
-              <button type="button" className="btn-primary" data-autofocus disabled={primary.busy} onClick={primary.onClick}>
-                {primary.busy ? <Spinner /> : primary.label}
-              </button>
-            )}
-          </div>
+          {!(guide.ready && !guide.needsRestart) && (
+            <button type="button" className="text-action" onClick={later}>稍后</button>
+          )}
         </div>
       </div>
     </Modal>

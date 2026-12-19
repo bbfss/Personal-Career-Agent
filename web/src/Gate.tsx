@@ -1344,6 +1344,18 @@ function DesktopPermissionsStep({
   const perm = useDesktopPermissionGuide({ poll: true });
   const [rechecking, setRechecking] = useState(false);
   const guide = perm.guide;
+  // 等待系统提示的那一项刚变为已授权：直接推进到下一项（若底部置顶浮条已开启，由主进程自动切到下一项设置栏目，避免重复跳转）
+  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
+  const advancedFrom = useRef<DesktopPermissionTarget | null>(null);
+  useEffect(() => {
+    if (!guide || !awaitingTarget || guide.helperOpen || advancedFrom.current === awaitingTarget) return;
+    const cur = guide.items.find((i) => i.settingsTarget === awaitingTarget);
+    if (!cur || cur.status !== "granted") return;
+    advancedFrom.current = awaitingTarget;
+    setAwaitingTarget(null);
+    const next = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
+    if (next?.settingsTarget) void perm.requestPermission(next.settingsTarget);
+  }, [guide, awaitingTarget, perm.requestPermission]);
 
   if (!guide) {
     return (
@@ -1357,20 +1369,9 @@ function DesktopPermissionsStep({
   const isMac = guide.platform === "darwin";
   const target = firstMissingTarget(guide);
   const lead = permissionLead(guide);
-  // 等待系统提示的那一项刚变为已授权：直接推进到下一项（只前进一次，避免同一目标反复弹提示）
-  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
-  const advancing = useRef(false);
-  useEffect(() => {
-    if (!awaitingTarget || advancing.current) return;
-    const cur = guide.items.find((i) => i.settingsTarget === awaitingTarget);
-    if (!cur || cur.status !== "granted") return;
-    advancing.current = true;
-    setAwaitingTarget(null);
-    const next = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
-    if (next?.settingsTarget) void perm.requestPermission(next.settingsTarget);
-  }, [guide, awaitingTarget, perm.requestPermission]);
 
   const requestTarget = (t: DesktopPermissionTarget) => {
+    advancedFrom.current = null;
     setAwaitingTarget(t);
     return perm.requestPermission(t);
   };
@@ -1426,22 +1427,29 @@ function DesktopPermissionsStep({
 
   return (
     <Standalone title={permissionTitle(guide)} aside={email ?? undefined} footer={footer}>
-      {needsRoleSetup && <DesktopStepStrip step={2} />}
-      {lead && <p className="-mt-1 text-2xs text-muted">{lead}</p>}
-      <DesktopPermissionPanel
-        guide={guide}
-        busyAction={perm.busyAction}
-        onRefresh={perm.refresh}
-        onOpenHelper={perm.openHelper}
-        onRequest={requestTarget}
-        onOpenSettings={perm.openSettings}
-        onRelaunch={handleRelaunch}
-      />
-      {primary && (
-        <button type="button" className="btn-primary h-10" disabled={primary.busy} onClick={primary.onClick}>
-          {primary.busy ? <Spinner /> : primary.label}
-        </button>
-      )}
+      <div className="flex flex-col gap-3">
+        {needsRoleSetup && <DesktopStepStrip step={2} />}
+        {lead && <p className="-mt-1 text-2xs text-muted">{lead}</p>}
+        <DesktopPermissionPanel
+          guide={guide}
+          busyAction={perm.busyAction}
+          onRefresh={perm.refresh}
+          onOpenHelper={perm.openHelper}
+          onRequest={requestTarget}
+          onOpenSettings={perm.openSettings}
+          onRelaunch={handleRelaunch}
+        />
+        {primary && (
+          <button
+            type="button"
+            className="btn-primary h-11 w-full justify-center rounded-xl text-sm font-medium"
+            disabled={primary.busy}
+            onClick={primary.onClick}
+          >
+            {primary.busy ? <Spinner /> : primary.label}
+          </button>
+        )}
+      </div>
     </Standalone>
   );
 }

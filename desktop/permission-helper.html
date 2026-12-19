@@ -295,7 +295,7 @@
         <div class="top">
           <div id="hint" class="hint" role="status">
             <svg class="arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path id="arrowPath" d="M12 19V5M6 11l6-6 6 6" /></svg>
-            <span id="hintText">打开上方开关</span>
+            <span id="hintText">拖到上方列表，或直接开开关</span>
           </div>
           <div id="tabs" class="tabs" role="tablist" aria-label="权限"></div>
           <button id="reveal" type="button" class="icon-btn" aria-label="在访达中显示" title="在访达中显示">
@@ -418,7 +418,7 @@
           arrowPath.setAttribute("d", UP);
           if (next.canDragApp) {
             hint.className = "hint";
-            hintText.textContent = "打开上方开关";
+            hintText.textContent = "拖到上方列表，或直接开开关";
             app.classList.remove("disabled");
             app.setAttribute("draggable", "true");
           } else {

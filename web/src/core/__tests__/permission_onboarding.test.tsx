@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { GateErrorBoundary, GateScreen } from "../../Gate";
 import {
   DesktopPermissionPanel,
   openPermissionOnboardingModal,
@@ -279,12 +280,12 @@ describe("PermissionOnboardingModal", () => {
     expect(dlg).not.toBeNull();
     const text = dlg.textContent ?? "";
     expect(text).toContain("开启系统权限");
-    expect(text).toContain("点「授权」后按系统提示允许，或在设置里打开开关");
     expect(text).toContain("辅助功能");
-    expect(text).toContain("控制微信收发");
     expect(text).toContain("录屏与系统录音");
-    expect(text).toContain("校验当前会话");
-    // 去长文案 / 去勋章 / 去告警套娃 / 去多余旧条目提示
+    // 去冗余备注与解释性长文案（与登录页极简风格保持一致）
+    expect(text).not.toContain("控制微信收发");
+    expect(text).not.toContain("校验当前会话");
+    expect(text).not.toContain("点「授权」后按系统提示允许");
     expect(text).not.toContain("旧条目");
     expect(text).not.toContain("防发错联系人校验");
     expect(text).not.toContain("不会读取系统密码");
@@ -477,6 +478,90 @@ describe("PermissionOnboardingModal · macOS 顺序授权", () => {
     });
     await click(buttons(dialog()!).find((b) => b.textContent?.includes("辅助功能"))!);
     expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
+  });
+
+  it("底部拖框浮条已打开时，由主进程自动切下一项设置栏目，前端不重复请求", async () => {
+    const guideListeners = new Set<(g: DesktopPermissionGuide) => void>();
+    let currentGuide = withLabels(macGuide({ helperOpen: false }));
+    const emitGuide = (next: DesktopPermissionGuide) => {
+      currentGuide = next;
+      for (const fn of guideListeners) fn(next);
+    };
+    const requestDesktopPermission = vi.fn(async (target: DesktopPermissionTarget) => {
+      // 主进程打开系统设置后同步弹出底部拖框浮条（helperOpen: true）
+      const opened = withLabels({ ...currentGuide, helperOpen: true });
+      emitGuide(opened);
+      return { nativePrompted: true, openedSettings: true, granted: false, guide: opened, requested: target };
+    });
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        getDesktopPermissionGuide: vi.fn(async () => currentGuide),
+        requestDesktopPermission,
+        onDesktopPermissionGuide: (cb) => {
+          guideListeners.add(cb);
+          return () => { guideListeners.delete(cb); };
+        },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<PermissionOnboardingModal />);
+    });
+    await click(btn(dialog()!, "授权")!);
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+
+    // 模拟用户在系统设置开启了辅助功能（浮条仍处于打开状态，主进程负责自动跳转录屏）
+    await act(async () => {
+      emitGuide(
+        withLabels({
+          ...currentGuide,
+          helperOpen: true,
+          items: currentGuide.items.map((i) =>
+            i.key === "accessibility" ? { ...i, status: "granted" as const } : i,
+          ),
+        }),
+      );
+    });
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it("GateScreen 开机权限页从异步空状态加载出 guide 时不触发 Hooks 顺序崩溃", async () => {
+    let resolveGuide!: (g: DesktopPermissionGuide) => void;
+    const pending = new Promise<DesktopPermissionGuide>((resolve) => {
+      resolveGuide = resolve;
+    });
+    const requestDesktopPermission = vi.fn(async (target: DesktopPermissionTarget) => ({
+      nativePrompted: true,
+      openedSettings: true,
+      granted: false,
+      guide: withLabels(macGuide({ helperOpen: true })),
+      requested: target,
+    }));
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        getDesktopPermissionGuide: vi.fn(() => pending),
+        requestDesktopPermission,
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <GateErrorBoundary>
+          <GateScreen gate={{ s: "desktop-permissions" }} mode="local" email="test@example.com" />
+        </GateErrorBoundary>,
+      );
+    });
+    expect(host.textContent).toContain("开启系统权限");
+
+    await act(async () => {
+      resolveGuide(withLabels(macGuide()));
+      await pending;
+    });
+    expect(host.textContent).not.toContain("加载失败");
+    expect(host.textContent).toContain("辅助功能");
+    expect(btn(host, "授权")).toBeTruthy();
   });
 });
 
