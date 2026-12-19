@@ -3,7 +3,7 @@
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server, ShieldCheck,
+  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server, ShieldCheck,
   SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -1564,39 +1564,104 @@ function Disclosure({ icon, title, summary, defaultOpen, children }: {
   );
 }
 
-const fmtDate = (t: number) => new Date(t < 1e12 ? t * 1000 : t).toLocaleDateString("zh-CN");
-
-/** 登录方式：已绑定的邮箱 / 第三方账号、已登录设备批准状态，以及添加更多登录方式 */
+/** 登录方式：极简三段式（邮箱多地址 / 第三方应用 / 其他设备确认登录） */
 function IdentityRows({ approverCount }: { approverCount: number }) {
   const { identities } = useAccount();
   const p = useProviders();
   const [linkEmail, setLinkEmail] = useState(false);
-  const linked = new Set(identities.map((i) => i.provider));
-  const more = p.oauth.filter((id) => !linked.has(id));
+  const emailIdentities = identities.filter((i) => i.provider === "email");
+  const oauthIdentities = identities.filter((i) => i.provider !== "email");
+  const linkedOAuth = new Set(oauthIdentities.map((i) => i.provider));
+  const moreOAuth = p.oauth.filter((id) => !linkedOAuth.has(id));
   const only = identities.length <= 1;
   const unlink = async (i: CloudIdentity) => {
-    if (!window.confirm(`解绑${PROVIDER[i.provider].name}「${i.email ?? i.subject_masked}」？之后不能再用它登录这个账号。`)) return;
+    if (!window.confirm(`移除${PROVIDER[i.provider].name}「${i.email ?? i.subject_masked}」？之后不能再用它登录此账号。`)) return;
     try {
       await unlinkIdentity(i.id);
-      toast("已解绑", "ok");
+      toast("已移除", "ok");
     } catch (e) {
       toast(accountError(e), "error");
     }
   };
   return (
     <>
-      {identities.map((i) => {
-        const Icon = PROVIDER[i.provider].icon;
-        return (
-          <EnvironmentRow key={i.id} icon={<Icon />} label={PROVIDER[i.provider].name} subtitle={`${i.email ?? i.subject_masked} · ${fmtDate(i.created_at)} 绑定`}>
-            <button className="text-action" disabled={only} title={only ? "至少保留一种登录方式" : undefined} onClick={() => void unlink(i)}>解绑</button>
-          </EnvironmentRow>
-        );
-      })}
+      <SettingsRow
+        title={<span className="inline-flex items-center gap-2"><Mail className="h-4 w-4 text-muted" aria-hidden />邮箱登录</span>}
+        control={
+          p.email ? (
+            linkEmail ? (
+              <button type="button" className="btn-ghost" onClick={() => setLinkEmail(false)}>取消</button>
+            ) : (
+              <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />添加</button>
+            )
+          ) : undefined
+        }
+      >
+        {emailIdentities.length > 0 && (
+          <ul className="mt-2 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel">
+            {emailIdentities.map((i) => (
+              <li key={i.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                <span className="min-w-0 truncate text-fg">{i.email ?? i.subject_masked}</span>
+                <button
+                  type="button"
+                  className="shrink-0 text-2xs text-action"
+                  disabled={only}
+                  title={only ? "至少保留一种登录方式" : undefined}
+                  onClick={() => void unlink(i)}
+                >
+                  移除
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {linkEmail && (
+          <div className="mt-2.5 max-w-[360px]">
+            <EmailOtp
+              intent="link"
+              existingEmails={emailIdentities.map((i) => i.email).filter((e): e is string => !!e)}
+              onDone={() => { setLinkEmail(false); toast("已添加邮箱", "ok"); }}
+            />
+          </div>
+        )}
+      </SettingsRow>
+      {(oauthIdentities.length > 0 || moreOAuth.length > 0) && (
+        <SettingsRow title={<span className="inline-flex items-center gap-2"><Globe className="h-4 w-4 text-muted" aria-hidden />第三方应用登录</span>}>
+          {oauthIdentities.length > 0 && (
+            <ul className="mt-2 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel">
+              {oauthIdentities.map((i) => {
+                const Icon = PROVIDER[i.provider].icon;
+                return (
+                  <li key={i.id} className="flex items-center gap-2.5 px-3 py-2 text-xs">
+                    <span className="shrink-0"><Icon /></span>
+                    <span className="font-medium text-fg">{PROVIDER[i.provider].name}</span>
+                    <span className="min-w-0 flex-1 truncate text-2xs text-muted">{i.email ?? i.subject_masked}</span>
+                    <button
+                      type="button"
+                      className="shrink-0 text-2xs text-action"
+                      disabled={only}
+                      title={only ? "至少保留一种登录方式" : undefined}
+                      onClick={() => void unlink(i)}
+                    >
+                      解绑
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {moreOAuth.length > 0 && (
+            <div className="mt-2.5">
+              <p className="mb-1.5 text-2xs text-muted">添加第三方应用</p>
+              <OAuthButtons ids={moreOAuth} intent="link" />
+            </div>
+          )}
+        </SettingsRow>
+      )}
       <EnvironmentRow
         icon={<Smartphone />}
-        label="已登录设备批准"
-        subtitle={approverCount > 0 ? `${approverCount} 台可批准设备` : "需至少 1 台可操作设备"}
+        label="其他设备确认登录"
+        subtitle={approverCount > 0 ? `${approverCount} 台可确认设备` : "需至少 1 台可操作设备"}
       >
         {approverCount > 0 ? (
           <span className="rounded-full bg-ok-soft px-2 py-px text-2xs font-medium text-ok">可用</span>
@@ -1604,27 +1669,6 @@ function IdentityRows({ approverCount }: { approverCount: number }) {
           <span className="text-2xs text-muted">未就绪</span>
         )}
       </EnvironmentRow>
-      {(more.length > 0 || p.email) && (
-        <SettingsRow
-          title="添加登录方式"
-          control={
-            p.email ? (
-              linkEmail ? (
-                <button type="button" className="btn-ghost" onClick={() => setLinkEmail(false)}>取消</button>
-              ) : (
-                <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />邮箱</button>
-              )
-            ) : undefined
-          }
-        >
-          {more.length > 0 && <div className="mt-2.5"><OAuthButtons ids={more} intent="link" /></div>}
-          {linkEmail && (
-            <div className="mt-2.5 max-w-[360px]">
-              <EmailOtp intent="link" onDone={() => { setLinkEmail(false); toast("已绑定邮箱", "ok"); }} />
-            </div>
-          )}
-        </SettingsRow>
-      )}
     </>
   );
 }
@@ -1635,28 +1679,42 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const signedIn = !!st.account;
   const canManageAll = st.canApprove && st.member?.targets === "*";
   const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
-  const toggle = async () => {
+  const disableLegacyApproval = async () => {
     setChanging(true);
-    try { await setRequireApproval(!st.requireApproval); }
-    catch (e) { toast(accountError(e), "error"); }
-    finally { setChanging(false); }
+    try {
+      await setRequireApproval(false);
+      toast("已关闭旧版二次验证", "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setChanging(false);
+    }
   };
+  const emailCount = st.identities.filter((i) => i.provider === "email").length;
+  const oauthNames = st.identities
+    .filter((i) => i.provider !== "email")
+    .map((i) => PROVIDER[i.provider]?.name)
+    .filter(Boolean);
   const methods = [
-    ...st.identities.map((i) => PROVIDER[i.provider]?.name).filter(Boolean),
-    ...(approverCount > 0 ? ["已登录设备批准"] : []),
+    ...(emailCount > 0 ? [emailCount > 1 ? `邮箱 (${emailCount})` : "邮箱"] : []),
+    ...oauthNames,
+    ...(approverCount > 0 ? ["其他设备确认"] : []),
   ];
   if (!signedIn && !hasLanServer) return null;
   return (
     <SettingsSection title="访问与安全">
-      {signedIn && (
+      {signedIn && st.requireApproval && canManageAll && (
         <SettingsRow
-          title={<span className="inline-flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-muted" aria-hidden />新设备二次验证</span>}
-          description={st.requireApproval ? "开启：新设备需已有设备批准并核对 6 位码" : "关闭：新设备验证后自动加入"}
-          control={<>{changing && <Spinner />}<Switch label="新设备二次验证" checked={st.requireApproval} disabled={changing || !canManageAll} onChange={() => void toggle()} /></>}
+          title={<span className="inline-flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-muted" aria-hidden />旧版新设备二次验证仍开启</span>}
+          control={
+            <button type="button" className="btn-outline" disabled={changing} onClick={() => void disableLegacyApproval()}>
+              {changing ? <Spinner /> : "关闭"}
+            </button>
+          }
         />
       )}
       {signedIn && (
-        <Disclosure icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方登录"}>
+        <Disclosure icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方应用"}>
           <IdentityRows approverCount={approverCount} />
         </Disclosure>
       )}

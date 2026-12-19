@@ -121,7 +121,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     expect(document.querySelector('input[placeholder="邮箱地址"]')).not.toBeNull();
     expect(buttonByText("继续")).toBeTruthy();
     expect(buttonByText("使用 Google 继续")).toBeTruthy();
-    expect(buttonByText("使用已登录设备批准")).toBeTruthy();
+    expect(buttonByText("使用其他设备确认登录")).toBeTruthy();
   });
 
   it("supports Method 1 (Email OTP), pasting spaced codes without truncation, and returning via unified back button", async () => {
@@ -186,7 +186,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "owner@example.com");
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
 
     expect(startPushLogin).toHaveBeenCalledWith("owner@example.com", expect.any(String));
@@ -212,7 +212,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "owner@example.com");
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     expect(document.querySelector('input[aria-label="6 位验证码"]')).not.toBeNull();
 
@@ -227,7 +227,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     // Also cancels on browser/mobile swipe back (popstate)
     cancelPushLogin.mockClear();
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     await act(async () => {
       window.dispatchEvent(new PopStateEvent("popstate"));
@@ -249,7 +249,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "owner@example.com");
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     expect(document.body.textContent).toContain("当前没有在线的已登录设备");
     await act(async () => {
@@ -278,7 +278,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "owner@example.com");
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     await act(async () => {
       buttonByText("刷新").click();
@@ -294,7 +294,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
   it("prompts for email when clicking remote device approval with empty email field", async () => {
     await render();
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     expect(startPushLogin).not.toHaveBeenCalled();
     const pushEmailInput = document.querySelector<HTMLInputElement>('input[placeholder="已登录该账号的邮箱地址"]')!;

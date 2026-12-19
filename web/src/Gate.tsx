@@ -318,7 +318,15 @@ export function useProviders() {
 }
 
 const OTP_LEN = 8;
-export function EmailOtp({ intent, onDone }: { intent: "login" | "link"; onDone?: () => void }) {
+export function EmailOtp({
+  intent,
+  existingEmails,
+  onDone,
+}: {
+  intent: "login" | "link";
+  existingEmails?: string[];
+  onDone?: () => void;
+}) {
   const [email, setEmail] = useState("");
   const [challenge, setChallenge] = useState<string | null>(null);
   const [code, setCode] = useState("");
@@ -335,6 +343,9 @@ export function EmailOtp({ intent, onDone }: { intent: "login" | "link"; onDone?
     const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr);
     const validAlias = intent === "login" && /^[a-z0-9._-]{2,64}$/i.test(addr);
     if (!validEmail && !validAlias) return setError("请输入有效的邮箱地址");
+    if (intent === "link" && existingEmails?.some((e) => e.toLowerCase() === addr.toLowerCase())) {
+      return setError("该邮箱已绑定");
+    }
     setBusy(true);
     setError("");
     try {
@@ -456,8 +467,8 @@ type LoginView = "entry" | "email-otp" | "push-email" | "push-wait";
 const LOGIN_STEP_TITLE: Record<LoginView, string> = {
   entry: "登录",
   "email-otp": "输入验证码",
-  "push-email": "已登录设备批准",
-  "push-wait": "等待批准",
+  "push-email": "其他设备确认登录",
+  "push-wait": "等待确认",
 };
 
 interface SavedPushState {
@@ -898,7 +909,7 @@ export function LoginForm({
             {cooldown > 0 ? `重新发送（${cooldown}s）` : "重新发送"}
           </button>
           <button type="button" className="min-h-9 text-action" disabled={busy} onClick={() => void beginPush(email)}>
-            改用已登录设备批准
+            改用其他设备确认
           </button>
         </div>
       </form>
@@ -1105,7 +1116,7 @@ export function LoginForm({
             onClick={() => void beginPush()}
           >
             <Smartphone className="h-[18px] w-[18px] text-muted" aria-hidden />
-            <span>使用已登录设备批准</span>
+            <span>使用其他设备确认登录</span>
           </button>
         </div>
       )}

@@ -15,6 +15,17 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "three-login-methods-and-approval-popup", area: "跨设备", title: "ChatGPT 风格三种登录方式、右上角一步批准弹窗与自动部署",
+    points: [
+      "重设计登录页为 ChatGPT 风格统一入口，支持邮箱验证码、Google 等第三方应用快捷登录、以及「其他设备确认登录」三种并列方式，去掉多余的新设备二次验证开关",
+      "已登录设备收到新设备请求时在右上角弹出悬浮审批卡片，直接选权限并一键「批准」原位展示 6 位验证码与一键复制；支持后台系统通知与标签页标题提醒",
+      "手机端 6 位验证码输入框全程可见、支持粘贴带空格验证码与自动聚焦，支持统一顶部返回按钮与手势返回并自动撤销远端弹窗，无在线设备时即时提示切换登录方式",
+      "设置 › 环境与账号 › 登录方式改为三段极简展示：支持绑定多个邮箱、添加第三方应用及查看其他设备确认登录状态",
+      "接入 GitHub Actions 自动部署流程：合并 main 后自动跑全量测试、构建托管前端、执行 D1 迁移并发布 Cloudflare Worker",
+    ],
+    commits: ["b5929ec", "6e4fa9f", "6230707", "c825237"],
+  },
+  {
     id: "wechat-desktop-builtin", area: "渠道", title: "桌面端内置本机微信连接（免 Python · 免 Tailscale · 托盘常驻）",
     points: [
       "ServiceAgent 桌面客户端（Mac / Windows）原生内置本机微信纯 GUI 连接能力，捆绑独立 Python 与系统无障碍/UI 自动化依赖，打开即可一键直连，告别终端黑框与环境配置",
