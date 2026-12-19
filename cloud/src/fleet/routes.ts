@@ -13,7 +13,7 @@ import type { Query } from '../db'
 import { ResendMailer } from '../mailer'
 const log = '/api/cp/fleet/log',
   requests = '/api/cp/fleet/requests'
-const head = async (c: Ctx, id: string) =>
+export const fleetHead = async (c: Ctx, id: string) =>
   (
     await c
       .get('db')
@@ -23,7 +23,7 @@ const head = async (c: Ctx, id: string) =>
       }>('SELECT seq head_seq,hash head_hash FROM fleet_entries WHERE account_id=? ORDER BY seq DESC LIMIT 1', id)
   )[0] ?? { head_seq: -1, head_hash: '' }
 const conflict = async (c: Ctx, id: string) =>
-  c.json({ detail: 'HEAD_CONFLICT', ...(await head(c, id)) }, 409)
+  c.json({ detail: 'HEAD_CONFLICT', ...(await fleetHead(c, id)) }, 409)
 
 export interface ActiveMember {
   public_key: string
@@ -169,7 +169,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     fail('INVALID_GENESIS')
   if ((e.policy || e.op === 'set-policy') && typeof e.policy?.require_approval !== 'boolean')
     fail('INVALID_POLICY')
-  const { members, requireApproval } = await verifyEntryCryptographically(c, id, e)
+  const { members } = await verifyEntryCryptographically(c, id, e)
   const body = jcsDumps(e),
     entryHash = await hash(body),
     now = c.get('now')
@@ -203,7 +203,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       e.seq - 1,
       e.prev_hash,
     )
-    const canAutoApprove = !requireApproval && members.get(e.signer)?.targets === '*'
+    const canAutoApprove = members.get(e.signer)?.targets === '*'
     insert[0] += canAutoApprove
       ? ' AND ((auto_eligible=1 AND challenge_nonce IS NULL AND approver_public_key IS NULL AND join_mac IS NULL) OR (challenge_nonce IS NOT NULL AND approver_public_key=?)))'
       : ' AND challenge_nonce IS NOT NULL AND approver_public_key=?)'
@@ -284,7 +284,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     }
   }
   const result = { head_seq: e.seq, head_hash: entryHash }
-  if (requestId && !requireApproval) {
+  if (requestId) {
     const delivery = sendAutoAlert(c, id, requestId, now).catch((err) => {
       console.error('Auto-enroll alert email failed', err)
     })
@@ -309,7 +309,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
   }
   return c.json(result)
 }
-function locationOf(c: Ctx): EnrollLocation | null {
+export function locationOf(c: Ctx): EnrollLocation | null {
   const req = c.req.raw as Request & { cf?: Record<string, unknown> }
   const geo = c.get('deps').geo?.(req) ?? req.cf ?? {}
   const location: EnrollLocation = {}
@@ -552,6 +552,16 @@ export function fleet(app: App) {
       supportsPin6,
     ])
     if (!(await c.get('db').batch(queries)).at(-1)) fail('INVALID_ENROLL_TOKEN')
+    // 同一账号下同一公钥重新发起申请时，作废旧的 pending 请求，避免审批端出现重复弹窗或与新设备错配
+    await c
+      .get('db')
+      .run(
+        "UPDATE enroll_requests SET status='expired',updated_at=? WHERE account_id=? AND public_key=? AND status='pending' AND id!=?",
+        now,
+        account_id,
+        b.public_key,
+        id,
+      )
     await notify(c, account_id, {
       type: 'fleet.enroll_request',
       t: 'fleet.enroll_request',
@@ -592,9 +602,10 @@ export function fleet(app: App) {
       status: string
       expires_at: number
       poll_token_hash: string | null
+      join_mac: string | null
       claimed_at: number | null
     }>('SELECT * FROM enroll_requests WHERE id=?', id)
-    if (!row || !row.poll_token_hash || row.poll_token_hash !== pollHash) fail('UNAUTHORIZED', 401)
+    if (!row || !row.join_mac || !row.poll_token_hash || row.poll_token_hash !== pollHash) fail('UNAUTHORIZED', 401)
     if (!(await proof(row.public_key, b.sig, 'pca-join-claim-v1:' + id))) fail('UNAUTHORIZED', 401)
     if (row.claimed_at !== null || row.expires_at <= now) fail('expired_token')
     if (row.status === 'denied') fail('access_denied', 403)

@@ -1,0 +1,70 @@
+name: Deploy Cloud Worker (serviceagent.bbfss.net)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "web/**"
+      - "cloud/**"
+      - ".github/workflows/deploy-cloud.yml"
+  workflow_dispatch:
+    inputs:
+      apply_migrations:
+        description: "部署前自动执行未应用的远程 D1 数据库迁移"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloud-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test, Build & Deploy Worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install & test web
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+
+      - name: Build hosted web assets
+        working-directory: web
+        run: npm run build:hosted
+
+      - name: Install & test cloud
+        working-directory: cloud
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+
+      - name: Apply remote D1 migrations
+        if: github.event_name != 'workflow_dispatch' || inputs.apply_migrations
+        working-directory: cloud
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 d1 migrations apply pca-control-plane --remote --force
+
+      - name: Deploy Cloudflare Worker
+        working-directory: cloud
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy

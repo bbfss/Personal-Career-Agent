@@ -25,7 +25,7 @@ import { localBase, localTokenHeaders } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory, syncDirectoryPresence, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
-import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
+import { b64, deleteIdentity, fingerprint, generateKey, hex, loadIdentity, raw, readIdentity, saveIdentity, sha, sign, type Identity } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectBestTunnel } from "./tunnel/transport";
@@ -46,7 +46,6 @@ export interface AccountState {
   session: SessionStatus;
   revoked: boolean;
   desktopDownloadUrl: string | null;
-  requireApproval: boolean;
   pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
   account: CloudAccount | null;
   identities: CloudIdentity[];
@@ -63,7 +62,6 @@ const empty: AccountState = {
   session: "unknown",
   revoked: false,
   desktopDownloadUrl: null,
-  requireApproval: true,
   pinRejected: null,
   account: null,
   identities: [],
@@ -184,6 +182,136 @@ export async function verifyEmailOtp(email: string, challenge_id: string, code: 
   });
   return refreshDirectory();
 }
+export interface PushLoginSession {
+  request_id: string;
+  poll_token: string;
+  expires_at: number;
+  head_seq: number;
+  head_hash: string;
+  approvers_online?: number | null;
+}
+export interface PushLoginStatus {
+  status: "pending" | "approved" | "denied" | "expired";
+  expires_at: number;
+  head_seq: number;
+  head_hash: string;
+  challenge_nonce: string | null;
+  challenge_mode: "pin6" | "qr" | null;
+  approver_public_key: string | null;
+  verify_attempts: number;
+  response_pending: boolean;
+  approvers_online?: number | null;
+}
+const pendingPushKeys = new Map<string, Identity>();
+const pendingPushKeyName = (id: string) => `pending:${id}`;
+async function loadPendingPushKey(id: string): Promise<Identity | null> {
+  const mem = pendingPushKeys.get(id);
+  if (mem) return mem;
+  const saved = await readIdentity(pendingPushKeyName(id)).catch(() => null);
+  if (saved) pendingPushKeys.set(id, saved);
+  return saved;
+}
+export async function startPushLogin(email: string, name?: string): Promise<PushLoginSession> {
+  if (desktop()) {
+    return api<PushLoginSession>("POST", "/api/account/push/start", { email });
+  }
+  const candidate = await generateKey("Ed25519");
+  const res = await api<PushLoginSession>("POST", "/api/auth/push/start", {
+    email,
+    public_key: candidate.pub,
+    kind: "client",
+    name: name || detectWebLabel(),
+    platform: "web",
+  });
+  pendingPushKeys.set(res.request_id, candidate);
+  void saveIdentity(pendingPushKeyName(res.request_id), candidate).catch(() => {});
+  return res;
+}
+export async function pollPushLogin(request_id: string, poll_token: string): Promise<PushLoginStatus> {
+  const path = desktop() ? "/api/account/push/status" : "/api/auth/push/status";
+  return api<PushLoginStatus>("POST", path, { request_id, poll_token });
+}
+export async function cancelPushLogin(
+  sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">,
+  options: { beacon?: boolean } = {},
+): Promise<void> {
+  pendingPushKeys.delete(sessionInfo.request_id);
+  void deleteIdentity(pendingPushKeyName(sessionInfo.request_id)).catch(() => {});
+  const payload = { request_id: sessionInfo.request_id, poll_token: sessionInfo.poll_token };
+  if (options.beacon && !desktop() && !mock && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+    try {
+      navigator.sendBeacon(
+        endpoint("/api/auth/push/cancel"),
+        new Blob([JSON.stringify(payload)], { type: "application/json" }),
+      );
+      return;
+    } catch {
+      /* fallback below */
+    }
+  }
+  const path = desktop() ? "/api/account/push/cancel" : "/api/auth/push/cancel";
+  await api("POST", path, payload).catch(() => {});
+}
+export async function respondPushLogin(
+  sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">,
+  pin: string,
+  status: PushLoginStatus,
+): Promise<{ ok: boolean; attempt: number }> {
+  if (!/^[0-9]{6}$/.test(pin)) throw Error("请输入 6 位数字");
+  if (desktop()) {
+    return api<{ ok: boolean; attempt: number }>("POST", "/api/account/push/respond", {
+      request_id: sessionInfo.request_id,
+      poll_token: sessionInfo.poll_token,
+      pin,
+    });
+  }
+  const candidate = await loadPendingPushKey(sessionInfo.request_id);
+  if (
+    !candidate ||
+    !status.challenge_nonce ||
+    !status.approver_public_key ||
+    status.challenge_mode !== "pin6"
+  ) {
+    throw Error("No trusted enrollment challenge");
+  }
+  const attempt = (status.verify_attempts ?? 0) + 1;
+  const tag = await computePin6Tag(
+    sessionInfo.request_id,
+    candidate.pub,
+    status.approver_public_key,
+    { seq: status.head_seq, hash: status.head_hash },
+    status.challenge_nonce,
+    pin,
+  );
+  return api<{ ok: boolean; attempt: number }>("POST", "/api/auth/push/respond", {
+    request_id: sessionInfo.request_id,
+    poll_token: sessionInfo.poll_token,
+    pin_tag: b64(tag),
+    attempt,
+    sig: await sign(candidate.privateKey, ...pin6SigParts(sessionInfo.request_id, status.challenge_nonce, attempt, tag)),
+  });
+}
+export async function claimPushLogin(sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">) {
+  if (desktop()) {
+    await api("POST", "/api/account/push/claim", {
+      request_id: sessionInfo.request_id,
+      poll_token: sessionInfo.poll_token,
+    });
+    return refreshDirectory();
+  }
+  const candidate = await loadPendingPushKey(sessionInfo.request_id);
+  if (!candidate) throw Error("INVALID_PUSH_SESSION");
+  const sig = await sign(candidate.privateKey, `pca-push-claim-v1:${sessionInfo.request_id}`);
+  const res = await api<{ ok: boolean; account: CloudAccount }>("POST", "/api/auth/push/claim", {
+    request_id: sessionInfo.request_id,
+    poll_token: sessionInfo.poll_token,
+    sig,
+  });
+  await saveIdentity(res.account.id, candidate);
+  pendingPushKeys.delete(sessionInfo.request_id);
+  void deleteIdentity(pendingPushKeyName(sessionInfo.request_id)).catch(() => {});
+  return refreshDirectory();
+}
 export async function startOAuthLogin(
   provider: Exclude<ProviderId, "email">,
   intent: "login" | "link" = "login",
@@ -222,6 +350,7 @@ function clearSession() {
   liveTabsByKey.clear();
   presenceHintsByFp.clear();
   pinChallenges.clear();
+  pendingPushKeys.clear();
   sessionEpoch++;
   commitments.clear();
   room?.close();
@@ -535,7 +664,6 @@ async function refreshOnce(epoch: number) {
       const status = await api<{
         logged_in: boolean;
         revoked?: boolean;
-        require_approval?: boolean;
         account: CloudAccount;
         identities: CloudIdentity[];
         fleet_head: FleetHead;
@@ -564,7 +692,6 @@ async function refreshOnce(epoch: number) {
       patch({
         account: status.account,
         revoked: false,
-        requireApproval: status.require_approval ?? true,
         identities: status.identities,
         devices: devices.devices,
         endpoints,
@@ -607,7 +734,6 @@ async function refreshOnce(epoch: number) {
       : (endpointsRes?.endpoints ?? []);
     patch({
       ...me,
-      requireApproval: trusted.policy.require_approval,
       devices: nextDevices,
       endpoints,
       requests: requests.requests,
@@ -786,32 +912,6 @@ async function resolveGrant(r: EnrollRequest, scopes: CloudScope[], requestedTar
     fleet_entry: entry,
   });
 }
-export async function setRequireApproval(enabled: boolean) {
-  if (desktop()) {
-    await api("POST", "/api/fleet/policy", { require_approval: enabled });
-  } else {
-    const account = currentAccount(),
-      a = await loadIdentity(account),
-      head = state.fleetHead;
-    const grant = trusted?.members.get(a.pub);
-    if (!grant?.scopes.includes("operate") || grant.targets !== "*") throw Error("Unauthorized grant");
-    const entry = await signEntry(
-      {
-        v: 1,
-        account_id: account,
-        seq: head.seq + 1,
-        prev_hash: head.hash,
-        op: "set-policy",
-        policy: { require_approval: enabled },
-        signer: a.pub,
-        ts: Math.floor(Date.now() / 1000),
-      },
-      a.privateKey,
-    );
-    await api("POST", "/api/cp/fleet/log", entry);
-  }
-  return refreshDirectory();
-}
 export async function resumeEnrollPinChallenge(
   id: string,
 ): Promise<{ pin: string; scopes: CloudScope[]; expires_at: number } | null> {
@@ -833,12 +933,15 @@ export async function resumeEnrollPinChallenge(
   return { pin: ch.pin, scopes: ch.scopes, expires_at: request.expires_at };
 }
 export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) {
-  if (desktop())
-    return api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
+  if (desktop()) {
+    const result = await api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
       "POST",
       "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
       { scopes },
     );
+    void refreshDirectory().catch(() => {});
+    return result;
+  }
   const a = await loadIdentity(currentAccount()),
     grant = trusted?.members.get(a.pub);
   const request = state.requests.find((r) => r.id === id);
@@ -870,6 +973,7 @@ export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) 
     mode: "pin6",
   });
   pinChallenges.set(id, { request: { ...request }, pin, nonce, scopes });
+  void refreshDirectory().catch(() => {});
   return { pin, scopes, expires_at: request.expires_at };
 }
 export async function submitEnrollPin(id: string, pin: string) {
@@ -902,7 +1006,7 @@ export async function submitEnrollPin(id: string, pin: string) {
 }
 async function processEnrollments(rows: EnrollRequest[]) {
   for (const id of pinChallenges.keys()) if (!rows.some((r) => r.id === id)) pinChallenges.delete(id);
-  if (!rows.length || (state.requireApproval && !pinChallenges.size)) return;
+  if (!rows.length) return;
   const a = await loadIdentity(currentAccount()),
     grant = trusted?.members.get(a.pub);
   if (!grant?.scopes.includes("operate") || grant.targets !== "*") return;
@@ -943,7 +1047,6 @@ async function processEnrollments(rows: EnrollRequest[]) {
           });
         }
       } else if (
-        !state.requireApproval &&
         r.auto_eligible === true &&
         grant.scopes.includes("read") &&
         !r.approver_public_key &&

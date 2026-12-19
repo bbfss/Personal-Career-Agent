@@ -165,11 +165,13 @@ export async function issue(
   label: string = kind,
   device: string | null = null,
   endpointFp: string | null = null,
+  reauthAt?: number,
 ) {
   const now = c.get('now'),
     sid = crypto.randomUUID(),
     refresh = random()
   const access = await sign(jwtKey(c), id, sid, now)
+  const resolvedReauthAt = reauthAt ?? (kind === 'device' ? 0 : now)
   await c
     .get('db')
     .run(
@@ -181,8 +183,8 @@ export async function issue(
       label,
       device,
       endpointFp,
-      // A device grant proves possession of the device key, not fresh account authentication.
-      kind === 'device' ? 0 : now,
+      // A device grant or push-login grant proves possession of a device key, not fresh account re-authentication.
+      resolvedReauthAt,
       now + 2592000,
       now,
       now,

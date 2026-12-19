@@ -2397,7 +2397,7 @@ async function installAccountDemo(waiting: boolean) {
     const r: EnrollRequest = {
       id: "req-" + Math.random().toString(36).slice(2, 8), account_id: accountId, public_key: pub, endpoint_fp: await fingerprint(pub), kind, device_id: device_id ?? null,
       location: { country: "中国", region: "广东", city: "深圳", lat: 22.54, lon: 114.06 },
-      auto_eligible: true, supports_pin6: true, challenge_mode: null,
+      auto_eligible: false, supports_pin6: true, challenge_mode: null,
       name, platform, head_seq: head.seq, head_hash: head.hash, status: "pending", expires_at: now() + 300, created_at: now(),
     };
     live.add(r.id);
@@ -2412,7 +2412,7 @@ async function installAccountDemo(waiting: boolean) {
       requests.push({
         id: "req-0001", account_id: accountId, public_key: n.ed25519_pub_b64, endpoint_fp: n.fp_hex, kind: "device", device_id: n.device_id, name: "Windows-Lenovo",
         platform: "windows", head_seq: v.enroll.head_seq, head_hash: v.enroll.head_hash, approver_public_key: a.ed25519_pub_b64,
-        challenge_nonce: b64(unhex(v.enroll.challenge_nonce_hex)), challenge_mode: "pin6", supports_pin6: true, auto_eligible: true,
+        challenge_nonce: b64(unhex(v.enroll.challenge_nonce_hex)), challenge_mode: "pin6", supports_pin6: true, auto_eligible: false,
         status: "pending", expires_at: t + 600, created_at: t,
       });
       return;
@@ -2424,7 +2424,7 @@ async function installAccountDemo(waiting: boolean) {
     await append(await signEntry({
       v: 1, account_id: accountId, seq: 0, prev_hash: "", op: "genesis",
       subject: { public_key: mac.pub, kind: "device", device_id: "dev-mac", label: "Mac Studio", platform: "mac" },
-      scopes: ["read", "operate"], targets: "*", policy: { require_approval: true }, ts: t - 86400 * 30, signer: mac.pub,
+      scopes: ["read", "operate"], targets: "*", policy: { require_approval: false }, ts: t - 86400 * 30, signer: mac.pub,
     }, mac.privateKey));
     await add({ public_key: win.pub, kind: "device", device_id: "dev-win", label: "Windows-Lenovo", platform: "windows" });
     await add({ public_key: vps.pub, kind: "device", device_id: "dev-vps", label: "腾讯云 VPS", platform: "linux" });

@@ -870,7 +870,7 @@ class Connector:
         self.requests = (await self.api("GET", REQUESTS))["requests"]
 
         def can_auto_join():
-            return self.fleet.metadata().get("require_approval", True) is False and any(
+            return any(
                 m["public_key"] == self.access.public_key and {"read", "operate"} <= set(m["scopes"]) and m["targets"] == "*"
                 for m in self.fleet.members()
             )
@@ -1727,7 +1727,7 @@ def status(c):
         pending_requests=c.requests,
         fleet_head=dict(zip(("seq", "hash"), c.fleet.head())),
         members=c.fleet.members(),
-        require_approval=c.fleet.metadata().get("require_approval", True),
+        require_approval=False,
     )
 
 
@@ -1755,6 +1755,96 @@ async def email_send(request: Request, body: dict):
 async def email_verify(request: Request, body: dict):
     c = connector(request)
     result = await c.api("POST", "/api/auth/email/verify", {**body, "client_kind": "desktop"})
+    pending = await c.login(result)
+    return {**status(c), **pending}
+
+
+@router.post("/api/account/push/start")
+async def push_login_start(request: Request, body: dict):
+    c = connector(request)
+    return await c.api(
+        "POST",
+        "/api/auth/push/start",
+        {
+            "email": body.get("email"),
+            "public_key": c.access.public_key,
+            "kind": "device",
+            "device_id": c.access.device_id,
+            "name": c.access.name,
+            "platform": detect_platform(),
+        },
+    )
+
+
+@router.post("/api/account/push/status")
+async def push_login_status(request: Request, body: dict):
+    c = connector(request)
+    return await c.api(
+        "POST",
+        "/api/auth/push/status",
+        {"request_id": body.get("request_id"), "poll_token": body.get("poll_token")},
+    )
+
+
+@router.post("/api/account/push/cancel")
+async def push_login_cancel(request: Request, body: dict):
+    c = connector(request)
+    return await c.api(
+        "POST",
+        "/api/auth/push/cancel",
+        {"request_id": body.get("request_id"), "poll_token": body.get("poll_token")},
+    )
+
+
+@router.post("/api/account/push/respond")
+async def push_login_respond(request: Request, body: dict):
+    c = connector(request)
+    pin = body.get("pin")
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{6}", pin):
+        raise HTTPException(400, "Invalid PIN")
+    rid = str(body.get("request_id") or "")
+    poll_token = str(body.get("poll_token") or "")
+    st = await c.api("POST", "/api/auth/push/status", {"request_id": rid, "poll_token": poll_token})
+    nonce = st.get("challenge_nonce")
+    approver = st.get("approver_public_key")
+    if not nonce or not approver or st.get("challenge_mode") != "pin6":
+        raise HTTPException(409, "No trusted enrollment challenge")
+    nonce_raw = p.b64d(nonce)
+    attempt = int(st.get("verify_attempts", 0)) + 1
+    tag = p.compute_pin6_tag(
+        rid,
+        p.b64d(c.access.public_key),
+        p.b64d(approver),
+        int(st["head_seq"]),
+        str(st["head_hash"]),
+        nonce_raw,
+        pin,
+    )
+    sig_msg = p.pin6_sig_message(rid, nonce_raw, attempt, tag)
+    return await c.api(
+        "POST",
+        "/api/auth/push/respond",
+        {
+            "request_id": rid,
+            "poll_token": poll_token,
+            "pin_tag": p.b64e(tag),
+            "attempt": attempt,
+            "sig": p.b64e(c.access.sign_protocol(sig_msg)),
+        },
+    )
+
+
+@router.post("/api/account/push/claim")
+async def push_login_claim(request: Request, body: dict):
+    c = connector(request)
+    rid = str(body.get("request_id") or "")
+    poll_token = str(body.get("poll_token") or "")
+    sig = p.b64e(c.access.sign_protocol(b"pca-push-claim-v1:" + rid.encode()))
+    result = await c.api(
+        "POST",
+        "/api/auth/push/claim",
+        {"request_id": rid, "poll_token": poll_token, "sig": sig},
+    )
     pending = await c.login(result)
     return {**status(c), **pending}
 
@@ -1994,15 +2084,6 @@ async def delete_ssh_tunnel(request: Request, tunnel_id: str):
         raise HTTPException(404, "SSH 隧道不存在")
 
 
-@router.post("/api/fleet/policy")
-async def set_policy(request: Request, body: dict):
-    c = local_connector(request)
-    await c.sync()
-    await c.api("POST", LOG, c.entry("set-policy", require_approval=body.get("require_approval")))
-    await c.sync()
-    return status(c)
-
-
 async def pending_row(c, rid):
     await c.sync()
     rows = (await c.api("GET", REQUESTS))["requests"]
@@ -2046,6 +2127,7 @@ async def pin_challenge(request: Request, rid: str, body: dict):
     c.cloud.setdefault("pin_challenges", {})[rid] = dict(row, challenge_nonce=nonce, pin=pin,
                                                          scopes=scopes, targets="*")
     c.save()
+    c.event("fleet.changed")
     return {"pin": pin, "scopes": scopes, "expires_at": row["expires_at"]}
 
 

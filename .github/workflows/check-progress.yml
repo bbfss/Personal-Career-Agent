@@ -1,0 +1,50 @@
+name: Check Progress Entry
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  check-progress:
+    name: Verify web/src/pages/Progress.tsx updated
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head with base
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Progress.tsx update for user-facing changes
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$PR_TITLE" == *"[skip-progress]"* || "$PR_BODY" == *"[skip-progress]"* ]]; then
+            echo "Skipped via [skip-progress] marker."
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          # 忽略纯测试、文档、CI 与脚本文件，仅检查面向用户的源码改动
+          USER_FACING="$(echo "$CHANGED" | grep -E '^(web/src/|cloud/src/|core/|plugins/|desktop/src/)' | grep -vE '(__tests__|\.test\.|\.spec\.)' || true)"
+          if [[ -z "$USER_FACING" ]]; then
+            echo "No user-facing source changes detected."
+            exit 0
+          fi
+
+          if echo "$CHANGED" | grep -qx 'web/src/pages/Progress.tsx'; then
+            echo "Progress.tsx updated. Check passed."
+            exit 0
+          fi
+
+          echo "::error::检测到面向用户的源码改动，但未更新 web/src/pages/Progress.tsx 的 UPDATES 开发进度记录！请在 UPDATES 顶部补充本次更新说明（若确为纯内部重构无需展示，可在 PR 标题或正文添加 [skip-progress]）。"
+          exit 1

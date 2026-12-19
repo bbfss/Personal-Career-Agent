@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Monitor, ShieldCheck, Smartphone } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Monitor, ShieldCheck, Smartphone } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -76,15 +76,15 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
     (!!latest.challenge_nonce && latest.challenge_mode === "qr");
   const member = state.members.some((m) => m.public_key === request.public_key);
   const pending = state.requests.some((r) => r.id === request.id);
-  const policyTurnedOff = !state.requireApproval && latest.auto_eligible !== false;
+  const autoApprovedOnly = latest.auto_eligible === true;
   const headChanged = latest.head_hash !== state.fleetHead.hash;
   useEffect(() => {
     if (member && step === 3) {
       rememberLabel(request.public_key, request.name);
       toast(`已批准 ${request.name}`, "ok");
     }
-    if (member || !pending || policyTurnedOff || headChanged) onClose();
-  }, [member, pending, policyTurnedOff, headChanged, step, request, onClose]);
+    if (member || !pending || autoApprovedOnly || headChanged) onClose();
+  }, [member, pending, autoApprovedOnly, headChanged, step, request, onClose]);
   useEffect(() => {
     if (!latest.challenge_nonce || latest.approver_public_key !== self || latest.challenge_mode !== "pin6")
       return;
@@ -336,19 +336,155 @@ const LEAVE_MS = 140;
 
 export default function ApprovalBanner() {
   const st = useEnrollState();
+  const self = useSelfKey();
   const [open, setOpen] = useState<EnrollRequest | null>(null);
   const [index, setIndex] = useState(0);
   const [snoozed, setSnoozed] = useState<ReadonlySet<string>>(() => new Set());
   const [leaving, setLeaving] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"" | "approve" | "deny">("");
+  const [scope, setScope] = useState<"operate" | "read">("operate");
+  const [pins, setPins] = useState<Record<string, { pin: string; scopes: CloudScope[] }>>({});
+  const [lostPins, setLostPins] = useState<Record<string, boolean>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [error, setError] = useState("");
   const card = useRef<HTMLDivElement>(null);
+  const prevIdsRef = useRef<Set<string>>(new Set());
+  const prevTitleRef = useRef<string | null>(null);
+  const trackedApprovalsRef = useRef<Map<string, { public_key: string; name: string }>>(new Map());
   const list = st.incoming;
   const i = Math.min(index, Math.max(0, list.length - 1));
   const current = list[i];
   const left = useSecondsLeft(current?.expires_at);
+  const activePin = current ? pins[current.id] : undefined;
+  const lostPin = current ? !!lostPins[current.id] : false;
+  const legacyQr =
+    !!current &&
+    (current.supports_pin6 === false || (!!current.challenge_nonce && current.challenge_mode === "qr"));
   // 「稍后」只收起已看过的请求；新请求到达时重新展开
   const expanded = !open && list.some((r) => !snoozed.has(r.id));
   const waiting = st.phase === "waiting" && !isControlOnly() && !/^#\/account(?:\/|$)/.test(location.hash);
+
+  // 新请求到达时自动切到最新到达的未延后请求；后台标签页 / 最小化窗口时发出系统通知
+  useEffect(() => {
+    const prev = prevIdsRef.current;
+    const newlyArrived = list.filter((r) => !prev.has(r.id));
+    if (newlyArrived.length > 0 && prev.size > 0) {
+      const idx = list.findIndex((r) => r.id === newlyArrived[0].id);
+      if (idx >= 0) setIndex(idx);
+    }
+    if (
+      newlyArrived.length > 0 &&
+      typeof document !== "undefined" &&
+      document.hidden &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      const newest = newlyArrived[0];
+      try {
+        const note = new Notification("新设备请求登录", {
+          body: `${newest.name}（${platformText(newest.platform)}）请求登录账号`,
+          tag: `pca-enroll-${newest.id}`,
+        });
+        note.onclick = () => {
+          window.focus();
+          note.close();
+        };
+      } catch {
+        /* ignore notification errors in restricted contexts */
+      }
+    }
+    prevIdsRef.current = new Set(list.map((r) => r.id));
+  }, [list]);
+
+  // 有待批准新设备时在标签页标题显示数量提示，处理完毕后还原原标题
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (list.length > 0) {
+      if (prevTitleRef.current === null) prevTitleRef.current = document.title;
+      document.title = `(${list.length}) 新设备请求登录 · ${prevTitleRef.current}`;
+    } else if (prevTitleRef.current !== null) {
+      document.title = prevTitleRef.current;
+      prevTitleRef.current = null;
+    }
+    return () => {
+      if (prevTitleRef.current !== null) {
+        document.title = prevTitleRef.current;
+        prevTitleRef.current = null;
+      }
+    };
+  }, [list.length]);
+
+  // 切换请求时清空旧错误提示
+  useEffect(() => {
+    setError("");
+  }, [current?.id]);
+
+  // 新设备通过验证码入组后给出成功反馈并清理本地状态
+  useEffect(() => {
+    if (!trackedApprovalsRef.current.size) return;
+    const members = st.members ?? [];
+    const requests = st.requests ?? [];
+    const joinedIds: string[] = [];
+    for (const [id, info] of trackedApprovalsRef.current) {
+      if (members.some((m) => m.public_key === info.public_key)) {
+        rememberLabel(info.public_key, info.name);
+        toast(`已批准 ${info.name}`, "ok");
+        joinedIds.push(id);
+      } else if (!requests.some((r) => r.id === id)) {
+        joinedIds.push(id);
+      }
+    }
+    if (!joinedIds.length) return;
+    for (const id of joinedIds) trackedApprovalsRef.current.delete(id);
+    setPins((prev) => {
+      const next = { ...prev };
+      for (const id of joinedIds) delete next[id];
+      return next;
+    });
+  }, [st.members, st.requests]);
+
+  // 已有本端发出的 pin6 challenge 时自动恢复验证码展示
+  useEffect(() => {
+    if (
+      !current ||
+      !current.challenge_nonce ||
+      current.approver_public_key !== self ||
+      current.challenge_mode !== "pin6" ||
+      pins[current.id] ||
+      lostPins[current.id]
+    ) {
+      return;
+    }
+    let live = true;
+    const reqId = current.id;
+    const pub = current.public_key;
+    const name = current.name;
+    void resumeEnrollPinChallenge(reqId)
+      .then((res) => {
+        if (!live) return;
+        if (res) {
+          trackedApprovalsRef.current.set(reqId, { public_key: pub, name });
+          setPins((prev) => ({ ...prev, [reqId]: { pin: res.pin, scopes: res.scopes } }));
+        } else {
+          setLostPins((prev) => ({ ...prev, [reqId]: true }));
+        }
+      })
+      .catch(() => live && setLostPins((prev) => ({ ...prev, [reqId]: true })));
+    return () => {
+      live = false;
+    };
+  }, [
+    current?.id,
+    current?.challenge_nonce,
+    current?.approver_public_key,
+    current?.challenge_mode,
+    current?.public_key,
+    current?.name,
+    self,
+    pins,
+    lostPins,
+  ]);
+
   const later = useCallback(() => {
     setLeaving(true);
     setTimeout(() => {
@@ -368,19 +504,71 @@ export default function ApprovalBanner() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [expanded, later]);
-  const deny = async () => {
-    if (!current) return;
-    setBusy(true);
+
+  const approve = async () => {
+    if (!current || busy) return;
+    if (legacyQr) {
+      setOpen(current);
+      return;
+    }
+    setBusy("approve");
+    setError("");
     try {
-      await denyEnrollRequest(current.id);
+      const scopes: CloudScope[] = scope === "operate" ? ["read", "operate"] : ["read"];
+      const result = await issueEnrollPinChallenge(current.id, scopes);
+      trackedApprovalsRef.current.set(current.id, { public_key: current.public_key, name: current.name });
+      setPins((prev) => ({ ...prev, [current.id]: { pin: result.pin, scopes } }));
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission().catch(() => {});
+      }
     } catch (e) {
-      toast(accountError(e), "error");
+      setError(accountError(e));
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   };
+
+  const deny = async () => {
+    if (!current || busy) return;
+    setBusy("deny");
+    setError("");
+    try {
+      await denyEnrollRequest(current.id);
+      trackedApprovalsRef.current.delete(current.id);
+      setPins((prev) => {
+        if (!prev[current.id]) return prev;
+        const next = { ...prev };
+        delete next[current.id];
+        return next;
+      });
+      setLostPins((prev) => {
+        if (!prev[current.id]) return prev;
+        const next = { ...prev };
+        delete next[current.id];
+        return next;
+      });
+    } catch (e) {
+      const msg = accountError(e);
+      setError(msg);
+      toast(msg, "error");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const copyPin = (reqId: string, pin: string) => {
+    void navigator.clipboard?.writeText(pin).then(
+      () => {
+        setCopiedId(reqId);
+        setTimeout(() => setCopiedId((cur) => (cur === reqId ? null : cur)), 1500);
+      },
+      () => {},
+    );
+  };
+
   if (!current && !waiting && !open) return null;
   const place = current ? placeText(current.location) : "";
+  const title = lostPin ? "验证码已失效" : activePin ? "登录验证码" : "新设备请求登录";
   return (
     <>
       {createPortal(
@@ -394,7 +582,7 @@ export default function ApprovalBanner() {
           >
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 shrink-0 text-primary" aria-hidden />
-              <h2 id="approval-pop-title" className="min-w-0 flex-1 truncate text-[13px] font-semibold">新设备请求登录</h2>
+              <h2 id="approval-pop-title" className="min-w-0 flex-1 truncate text-[13px] font-semibold">{title}</h2>
               {list.length > 1 && (
                 <div className="flex shrink-0 items-center text-2xs tabular-nums text-muted">
                   <button type="button" className="icon-btn h-6 w-6" aria-label="上一台" disabled={i === 0} onClick={() => setIndex(i - 1)}><ChevronLeft className="h-3.5 w-3.5" /></button>
@@ -412,11 +600,94 @@ export default function ApprovalBanner() {
                 </p>
               </div>
             </div>
-            <div className="mt-3 flex justify-end gap-1.5">
-              <button type="button" className="btn-ghost" onClick={later}>稍后</button>
-              <button type="button" className="btn-ghost" disabled={busy} onClick={() => void deny()}>{busy ? <Spinner /> : "拒绝"}</button>
-              <button type="button" className="btn-primary" disabled={!left || busy} onClick={() => setOpen(current)}>批准</button>
-            </div>
+            {lostPin ? (
+              <>
+                <p className="mt-2.5 text-2xs text-muted">页面刷新后原验证码已失效，请拒绝后让新设备重新发起。</p>
+                <div className="mt-3 flex justify-end gap-1.5">
+                  <button type="button" className="btn-ghost" onClick={later}>稍后</button>
+                  <button type="button" className="btn-primary" disabled={!!busy} onClick={() => void deny()}>
+                    {busy === "deny" ? <Spinner /> : "拒绝并重来"}
+                  </button>
+                </div>
+              </>
+            ) : activePin ? (
+              <>
+                <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
+                  <p className="select-all font-mono text-2xl font-semibold tracking-[0.22em] tabular-nums">
+                    {activePin.pin.slice(0, 3)} {activePin.pin.slice(3)}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-ghost h-7 px-2 text-2xs"
+                    aria-label="复制验证码"
+                    onClick={() => copyPin(current.id, activePin.pin)}
+                  >
+                    {copiedId === current.id ? <Check className="h-3.5 w-3.5 text-ok" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedId === current.id ? "已复制" : "复制"}
+                  </button>
+                </div>
+                <p className="mt-1.5 text-2xs text-muted">仅在本人新设备输入，勿告知他人</p>
+                <p role="status" className="mt-2 flex items-center gap-1.5 text-2xs text-muted">
+                  {left ? (
+                    <>
+                      <Spinner className="h-3 w-3" />
+                      等待新设备输入验证码
+                    </>
+                  ) : (
+                    "验证码已过期"
+                  )}
+                </p>
+                {isMock() && (
+                  <button
+                    type="button"
+                    className="btn-ghost mt-1.5 h-7 px-2 text-2xs"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("demo.enroll.input", { detail: { id: current.id, pin: activePin.pin } }),
+                      )
+                    }
+                  >
+                    模拟新设备输入
+                  </button>
+                )}
+                <div className="mt-3 flex justify-end gap-1.5">
+                  <button type="button" className="btn-ghost" onClick={later}>稍后</button>
+                  <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => void deny()}>
+                    {busy === "deny" ? <Spinner /> : "拒绝"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="seg mt-2.5" role="group" aria-label="权限">
+                  {(["operate", "read"] as const).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      aria-pressed={scope === s}
+                      className={cx("seg-item flex-1", scope === s && "seg-on")}
+                      onClick={() => setScope(s)}
+                    >
+                      {s === "operate" ? "可操作" : "只读"}
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-3 flex justify-end gap-1.5">
+                  <button type="button" className="btn-ghost" onClick={later}>稍后</button>
+                  <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => void deny()}>
+                    {busy === "deny" ? <Spinner /> : "拒绝"}
+                  </button>
+                  <button type="button" className="btn-primary" disabled={!left || !!busy} onClick={() => void approve()}>
+                    {busy === "approve" ? <Spinner /> : "批准"}
+                  </button>
+                </div>
+              </>
+            )}
+            {error && (
+              <p role="alert" className="mt-2 text-2xs text-danger">
+                {error}
+              </p>
+            )}
           </div>
         ) : current && !open ? (
           <button type="button" className="corner-pop corner-pop-in glass-pop flex items-center gap-1.5 rounded-full px-3 py-1.5 text-2xs font-medium" onClick={() => setSnoozed(new Set())}>
