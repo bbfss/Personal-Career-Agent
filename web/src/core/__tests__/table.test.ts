@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compareCells, matchAll, matchCond, orderColumns, sortRows, toCsv, type Cond } from "../table";
+import { coerceCsvCell, compareCells, matchAll, matchCond, orderColumns, parseCsv, sortRows, toCsv, type Cond } from "../table";
 
 const c = (op: Cond["op"], value: Cond["value"] = ""): Cond => ({ id: "x", key: "k", op, value });
 
@@ -72,5 +72,39 @@ describe("筛选与导出的边界", () => {
   });
   it("前导空白、换行后再接公式符号同样按文本导出", () => {
     expect(toCsv([["  =cmd", "\n@SUM(A1)", "\t1"]])).toBe("\uFEFF'  =cmd,\"'\n@SUM(A1)\",'\t1\r\n");
+  });
+  it("支持相对日期快捷筛选（今天 / 近7天 / 未来7天 / 本周 / 本月 / 已过期）", () => {
+    // 2026-12-16 为周三
+    const now = new Date(2026, 11, 16, 14, 0);
+    expect(matchCond(c("eq", "@today"), "2026-12-16", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@today"), "2026-12-15", "date", now)).toBe(false);
+    expect(matchCond(c("eq", "@yesterday"), "2026-12-15", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@tomorrow"), "2026-12-17", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@past_7d"), "2026-12-10", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@past_7d"), "2026-12-09", "date", now)).toBe(false);
+    expect(matchCond(c("eq", "@next_7d"), "2026-12-22", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@next_7d"), "2026-12-23", "date", now)).toBe(false);
+    expect(matchCond(c("eq", "@this_week"), "2026-12-14", "date", now)).toBe(true); // 周一
+    expect(matchCond(c("eq", "@this_week"), "2026-12-20", "date", now)).toBe(true); // 周日
+    expect(matchCond(c("eq", "@this_week"), "2026-12-21", "date", now)).toBe(false);
+    expect(matchCond(c("eq", "@this_month"), "2026-12-31", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@overdue"), "2026-12-15", "date", now)).toBe(true);
+    expect(matchCond(c("eq", "@overdue"), "2026-12-16", "date", now)).toBe(false);
+  });
+  it("解析 CSV 与 Excel 复制的 TSV 并按字段类型规范化", () => {
+    expect(parseCsv('\uFEFF项目,金额,备注\r\n"华东,仓储","¥185,000","第一行\n第二行"')).toEqual([
+      ["项目", "金额", "备注"],
+      ["华东,仓储", "¥185,000", "第一行\n第二行"],
+    ]);
+    expect(parseCsv("项目\t金额\t日期\n星辰中台\t¥240,000\t2026/12/18")).toEqual([
+      ["项目", "金额", "日期"],
+      ["星辰中台", "¥240,000", "2026/12/18"],
+    ]);
+    expect(coerceCsvCell({ type: "number" }, "¥185,000")).toBe(185000);
+    expect(coerceCsvCell({ type: "int" }, "68%")).toBe(68);
+    expect(coerceCsvCell({ type: "bool" }, "是")).toBe(true);
+    expect(coerceCsvCell({ type: "date" }, "2026/12/8")).toBe("2026-12-08");
+    expect(coerceCsvCell({ type: "enum", options: ["待启动", "交付中"] }, "交付中")).toBe("交付中");
+    expect(coerceCsvCell({ type: "list" }, "华东、重点,核心")).toEqual(["华东", "重点", "核心"]);
   });
 });

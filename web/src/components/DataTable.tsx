@@ -1,5 +1,5 @@
-// 通用数据表宿主：多视图（表格 / 看板 / 画廊 / 日历）、筛选、排序、分组、底栏统计、就地编辑与批量操作。整页与文档内嵌共用
-import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+// 通用数据表宿主：多视图（表格 / 看板 / 画廊 / 日历）、快捷筛选、排序、分组、底栏统计、极速就地编辑与批量操作。整页与文档内嵌共用
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowDown, ArrowDownUp, ArrowLeftToLine, ArrowRightToLine, ArrowUp, Calendar, Check, ChevronDown, ChevronRight, CircleDot, Columns3, Copy,
@@ -7,14 +7,16 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
-  blankView, DEFAULT_VIEW_ID, errText, fieldKind, formatValue, isEmptyValue, matchAll, needsValue, OP_LABEL, OPS, orderColumns, sortRows, toCsv, valueProblem,
+  blankView, DATE_PRESETS, datePresetLabel, DEFAULT_VIEW_ID, errText, fieldKind, formatValue, isComplete, isDatePreset, isEmptyValue, matchAll,
+  needsValue, opLabel, OPS, orderColumns, sortRows, toCsv, valueProblem,
   type AggregationId, type ColKind, type Cond, type FieldSpec, type Op, type SortRule, type TableDensity, type TableLayoutId, type TableView,
 } from "../core";
 import { cx, Empty, FieldInput, Modal, MultiSelect, Select, Spinner, Switch, toast, useMedia } from "../ui";
 import {
-  AGGREGATION_LABEL, aggregationsForKind, BoardLayout, CalendarLayout, computeAggregation, GalleryLayout, LAYOUT_BY_ID, LAYOUT_PLUGINS, RichCell,
+  AGGREGATION_LABEL, aggregationsForKind, BoardLayout, CalendarLayout, colIcon, computeAggregation, GalleryLayout, LAYOUT_BY_ID, LAYOUT_PLUGINS, RichCell,
   type LayoutProps, type PluginCol,
 } from "./TablePlugins";
+import { optionTone, Pill } from "../pages/Profile";
 
 // ---------------------------------------------------------------- 列
 
@@ -25,6 +27,8 @@ export interface DataTableViewHandle {
   revealColumn(key: string, anchor?: ColumnAnchor): void;
   /** 字段删除后清掉视图里对它的引用 */
   pruneColumn(key: string): void;
+  /** 当前激活视图编号（供宿主复制嵌入代码等） */
+  activeViewId?: () => string;
 }
 
 const KIND_OF: Record<string, ColKind> = { string: "text", int: "number", number: "number", enum: "enum", multi: "list", tags: "list", date: "date", bool: "bool" };
@@ -36,7 +40,7 @@ export const colWidth = (col: DataCol, widths: Readonly<Record<string, number>>,
   widths[col.key] ?? col.defaultWidth ?? (col.key === primaryKey ? 220 : Math.max(FORMAT_WIDTH[col.spec?.format ?? ""] ?? DEFAULT_WIDTH[col.kind], Math.min(220, col.label.length * 14 + 40)));
 export const Cell = RichCell;
 
-const CHECK_W = 40, TRAIL_W = 44, CARD_H = 64, OVERSCAN = 12;
+const CHECK_W = 40, TRAIL_W = 58, CARD_H = 64, OVERSCAN = 12;
 const DENSITIES: readonly TableDensity[] = ["compact", "normal", "tall"];
 const DENSITY_LABEL: Record<TableDensity, string> = { compact: "紧凑", normal: "标准", tall: "宽松" };
 const ROW_H: Record<TableDensity, number> = { compact: 32, normal: 38, tall: 48 };
@@ -253,9 +257,12 @@ export function Floating({ anchor, onClose, children, width = 320, label }: { an
   </div>, document.body);
 }
 
-export const MenuItem = ({ icon: Icon, children, onClick, danger, disabled }: { icon: LucideIcon; children: ReactNode; onClick: () => void; danger?: boolean; disabled?: boolean }) =>
+export const MenuItem = ({ icon: Icon, children, onClick, danger, disabled, active }: { icon: LucideIcon; children: ReactNode; onClick: () => void; danger?: boolean; disabled?: boolean; active?: boolean }) =>
   <button type="button" role="menuitem" className={cx("popover-action w-full", danger && "text-danger")} disabled={disabled} onClick={onClick}>
-    <Icon className={cx("h-4 w-4", danger ? "text-danger" : "text-muted")} aria-hidden />{children}</button>;
+    <Icon className={cx("h-4 w-4 shrink-0", danger ? "text-danger" : active ? "text-primary" : "text-muted")} aria-hidden />
+    <span className="min-w-0 flex-1 truncate text-left">{children}</span>
+    {active && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+  </button>;
 export const MenuSep = () => <div role="separator" className="-mx-2 my-1 h-px bg-line" />;
 const CheckItem = ({ on, children, onClick }: { on: boolean; children: ReactNode; onClick: () => void }) =>
   <button type="button" role="menuitemradio" aria-checked={on} className="popover-action w-full" onClick={onClick}>
@@ -263,32 +270,121 @@ const CheckItem = ({ on, children, onClick }: { on: boolean; children: ReactNode
 const ConfigRow = ({ label, children }: { label: string; children: ReactNode }) =>
   <div className="flex min-h-9 items-center justify-between gap-3 px-1.5 text-[13px]"><span className="shrink-0 text-muted">{label}</span>{children}</div>;
 
-// ---------------------------------------------------------------- 筛选、排序、字段面板
+// ---------------------------------------------------------------- 筛选、排序、分组、字段面板
 
 const newCondId = () => Math.random().toString(36).slice(2, 9);
-function ValueInput({ col, cond, options, onChange }: { col: DataCol; cond: Cond; options: string[]; onChange: (v: Cond["value"]) => void }) {
+
+function DateValueInput({ col, cond, onChange }: { col: DataCol; cond: Cond; onChange: (v: string, nextOp?: Op) => void }) {
+  const val = Array.isArray(cond.value) ? cond.value[0] ?? "" : cond.value;
+  const preset = isDatePreset(val);
+  const showPresets = cond.op === "eq";
+  const selectOptions = [
+    { value: "", label: "指定日期…", muted: true },
+    ...DATE_PRESETS.map((p) => ({ value: p.value, label: p.label })),
+  ];
+  if (showPresets && preset) {
+    return <div className="flex min-w-0 flex-1 items-center gap-1">
+      <Select aria-label={`${col.label}快捷日期`} className="h-8" wrapperClassName="min-w-0 flex-1" value={val}
+        onChange={(v) => onChange(v)} options={selectOptions} />
+    </div>;
+  }
+  return <div className="flex min-w-0 flex-1 items-center gap-1">
+    <input className="input h-8 min-w-0 flex-1" aria-label={`${col.label}的值`} type="date" value={preset ? "" : val} onChange={(e) => onChange(e.target.value)} />
+    {showPresets && (
+      <Select aria-label="相对日期" className="h-8 px-1.5 text-[12px]" wrapperClassName="!w-16 shrink-0" value=""
+        placeholder="相对" onChange={(v) => { if (v) onChange(v, "eq"); }}
+        options={DATE_PRESETS.map((p) => ({ value: p.value, label: p.label }))} />
+    )}
+  </div>;
+}
+
+function ValueInput({ col, cond, options, onChange }: { col: DataCol; cond: Cond; options: string[]; onChange: (v: Cond["value"], nextOp?: Op) => void }) {
   if (!needsValue(cond.op)) return <span className="flex-1" />;
   if (col.kind === "enum" || col.kind === "list") {
     const list = Array.isArray(cond.value) ? cond.value : cond.value ? [cond.value] : [];
     return <div className="min-w-0 flex-1">
-      <MultiSelect label={`${col.label}的值`} value={list} options={options} onChange={onChange} className="select-input h-8 w-full">
+      <MultiSelect label={`${col.label}的值`} value={list} options={options} onChange={(v) => onChange(v)} className="select-input h-8 w-full">
         <span className={cx("block truncate text-left", !list.length && "text-faint")}>{list.join("、") || "选择值"}</span>
       </MultiSelect>
     </div>;
   }
+  if (col.kind === "date") {
+    return <DateValueInput col={col} cond={cond} onChange={(v, nextOp) => onChange(v, nextOp)} />;
+  }
   const text = Array.isArray(cond.value) ? cond.value[0] ?? "" : cond.value;
-  return <input className="input h-8 min-w-0 flex-1" aria-label={`${col.label}的值`} type={col.kind === "date" ? "date" : col.kind === "number" ? "number" : "text"}
-    value={text} onChange={(e) => onChange(e.target.value)} placeholder="值" />;
+  return <input className="input h-8 min-w-0 flex-1" aria-label={`${col.label}的值`} type={col.kind === "number" ? "number" : "text"}
+    value={text} onChange={(e) => onChange(e.target.value)} placeholder="输入值" />;
 }
 
+/** 筛选面板：顶部提供高频单选列「一键快捷筛选」+ 零空窗规则编辑器 */
 function FilterPanel({ cols, primaryKey, view, optionsOf, update }: { cols: DataCol[]; primaryKey: string; view: TableView; optionsOf: (col: DataCol) => string[]; update: (p: Partial<TableView>) => void }) {
   const byKey = new Map(cols.map((c) => [c.key, c]));
   const setCond = (id: string, patch: Partial<Cond>) => update({ conds: view.conds.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+  const quickCol = useMemo(() => cols.find((c) => c.kind === "enum" && optionsOf(c).length > 0), [cols, optionsOf]);
+  const quickOptions = useMemo(() => (quickCol ? optionsOf(quickCol).slice(0, 8) : []), [quickCol, optionsOf]);
+  const quickCond = quickCol ? view.conds.find((c) => c.key === quickCol.key && c.op === "any") : undefined;
+  const quickPicked = useMemo(() => {
+    const raw = quickCond?.value;
+    return new Set(Array.isArray(raw) ? raw : raw ? [raw] : []);
+  }, [quickCond]);
+
+  const toggleQuick = (opt: string) => {
+    if (!quickCol) return;
+    const next = new Set(quickPicked);
+    if (next.has(opt)) next.delete(opt); else next.add(opt);
+    const list = [...next];
+    if (!list.length) {
+      update({ conds: view.conds.filter((c) => c.id !== quickCond?.id) });
+    } else if (quickCond) {
+      setCond(quickCond.id, { value: list });
+    } else {
+      update({ conds: [{ id: newCondId(), key: quickCol.key, op: "any", value: list }, ...view.conds] });
+    }
+  };
+
   const add = () => {
-    const col = cols.find((c) => c.key !== primaryKey) ?? cols[0];
+    const unused = cols.find((c) => c.key !== primaryKey && !view.conds.some((x) => x.key === c.key));
+    const col = unused ?? cols.find((c) => c.key !== primaryKey) ?? cols[0];
     if (col) update({ conds: [...view.conds, { id: newCondId(), key: col.key, op: OPS[col.kind][0], value: "" }] });
   };
-  return <div className="flex flex-col gap-2 p-1">
+
+  // 打开空筛选面板且没有快捷单选列时，直接展示一条草稿条件，减少一次「+ 添加条件」点击
+  useEffect(() => {
+    if (!view.conds.length && !quickCol && cols.length) add();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return <div className="flex flex-col gap-2.5 p-1">
+    {quickCol && quickOptions.length > 0 && (
+      <div className="flex flex-col gap-1.5 border-b border-line pb-2.5">
+        <div className="flex items-center justify-between text-2xs text-faint">
+          <span>按「{quickCol.label}」快捷筛选</span>
+          {quickPicked.size > 0 && (
+            <button type="button" className="text-action text-2xs" onClick={() => update({ conds: view.conds.filter((c) => c.id !== quickCond?.id) })}>不限</button>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {quickOptions.map((opt) => {
+            const on = quickPicked.has(opt);
+            return (
+              <button
+                key={opt}
+                type="button"
+                aria-pressed={on}
+                onClick={() => toggleQuick(opt)}
+                className={cx(
+                  "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[12px] transition-colors",
+                  on ? "border-primary bg-primary/10 font-medium text-primary" : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
+                )}
+              >
+                {on && <Check className="h-3 w-3 shrink-0" aria-hidden />}
+                <span>{opt}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    )}
+
     {view.conds.length > 1 && <Select aria-label="条件关系" className="h-8" wrapperClassName="!w-40" value={view.match} onChange={(v) => update({ match: v as TableView["match"] })}
       options={[{ value: "and", label: "满足全部条件" }, { value: "or", label: "满足任一条件" }]} />}
     {view.conds.map((cond) => {
@@ -299,22 +395,112 @@ function FilterPanel({ cols, primaryKey, view, optionsOf, update }: { cols: Data
           const next = byKey.get(key);
           if (next) setCond(cond.id, { key, op: OPS[next.kind][0], value: "" });
         }} options={cols.map((c) => ({ value: c.key, label: c.label }))} />
-        <Select aria-label="条件" className="h-8" wrapperClassName="!w-20 shrink-0" value={cond.op} onChange={(op) => setCond(cond.id, { op: op as Op })}
-          options={OPS[col.kind].map((op) => ({ value: op, label: OP_LABEL[op] }))} />
-        <ValueInput col={col} cond={cond} options={optionsOf(col)} onChange={(value) => setCond(cond.id, { value })} />
+        <Select aria-label="条件" className="h-8" wrapperClassName="!w-20 shrink-0" value={cond.op} onChange={(op) => {
+          const nextOp = op as Op;
+          const resetDatePreset = col.kind === "date" && nextOp !== "eq" && typeof cond.value === "string" && isDatePreset(cond.value);
+          setCond(cond.id, { op: nextOp, ...(resetDatePreset ? { value: "" } : {}) });
+        }} options={OPS[col.kind].map((op) => ({ value: op, label: opLabel(col.kind, op) }))} />
+        <ValueInput col={col} cond={cond} options={optionsOf(col)} onChange={(value, nextOp) => setCond(cond.id, { value, ...(nextOp ? { op: nextOp } : {}) })} />
         <button type="button" className="icon-btn h-7 w-7 shrink-0" aria-label="删除条件" onClick={() => update({ conds: view.conds.filter((c) => c.id !== cond.id) })}><X className="h-3.5 w-3.5" /></button>
       </div>;
     })}
     <div className="flex items-center gap-2">
-      <button type="button" className="btn-ghost h-8 px-2" onClick={add}><Plus className="h-4 w-4" aria-hidden />添加条件</button>
+      <button type="button" className="btn-ghost h-8 px-2" onClick={add}><Plus className="h-4 w-4" aria-hidden />添加筛选条件</button>
       {view.conds.length > 0 && <button type="button" className="btn-ghost ml-auto h-8 px-2 text-muted" onClick={() => update({ conds: [] })}>清除全部</button>}
     </div>
   </div>;
 }
 
+/** 点击单条筛选芯片时弹出的轻便原地编辑浮层 */
+function SingleCondPopover({ col, cond, options, onUpdate, onDelete }: {
+  col: DataCol; cond: Cond; options: string[];
+  onUpdate: (patch: Partial<Cond>) => void; onDelete: () => void;
+}) {
+  const list = Array.isArray(cond.value) ? cond.value : cond.value ? [cond.value] : [];
+  const valStr = Array.isArray(cond.value) ? cond.value[0] ?? "" : cond.value;
+  return <div className="flex flex-col gap-2 p-1">
+    <div className="flex items-center gap-1.5">
+      <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">{col.label}</span>
+      <Select aria-label="条件" className="h-7 text-[12px]" wrapperClassName="!w-24 shrink-0" value={cond.op}
+        onChange={(op) => {
+          const nextOp = op as Op;
+          const resetPreset = col.kind === "date" && nextOp !== "eq" && isDatePreset(valStr);
+          onUpdate({ op: nextOp, ...(resetPreset ? { value: "" } : {}) });
+        }}
+        options={OPS[col.kind].map((op) => ({ value: op, label: opLabel(col.kind, op) }))} />
+      <button type="button" className="icon-btn h-7 w-7 shrink-0 hover:text-danger" aria-label="删除条件" title="删除条件" onClick={onDelete}>
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    {needsValue(cond.op) && (col.kind === "enum" || col.kind === "list") && (
+      <div className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+        {options.map((opt) => {
+          const on = list.includes(opt);
+          return (
+            <button key={opt} type="button" role="menuitemcheckbox" aria-checked={on}
+              onClick={() => onUpdate({ value: on ? list.filter((x) => x !== opt) : [...list, opt] })}
+              className="popover-action w-full">
+              <span className={cx("tick shrink-0", on && "tick-on")}>{on && <Check className="h-3 w-3" strokeWidth={3} aria-hidden />}</span>
+              {col.spec && col.kind === "enum"
+                ? <Pill tone={optionTone(col.spec, opt) ?? "gray"}>{opt}</Pill>
+                : <span className="min-w-0 flex-1 truncate text-left">{opt}</span>}
+            </button>
+          );
+        })}
+        {!options.length && <span className="px-2 py-1 text-2xs text-faint">暂无选项</span>}
+      </div>
+    )}
+
+    {needsValue(cond.op) && col.kind === "date" && (
+      <div className="flex flex-col gap-2">
+        {cond.op === "eq" && (
+          <div className="flex flex-wrap gap-1">
+            {DATE_PRESETS.map((p) => {
+              const on = valStr === p.value;
+              return (
+                <button key={p.value} type="button" aria-pressed={on}
+                  onClick={() => onUpdate({ op: "eq", value: p.value })}
+                  className={cx("rounded-md border px-2 py-1 text-[12px] transition-colors",
+                    on ? "border-primary bg-primary/10 font-medium text-primary" : "border-line text-muted hover:bg-hover hover:text-fg")}>
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <input className="input h-8 w-full" aria-label={`${col.label}具体日期`} type="date"
+          value={isDatePreset(valStr) ? "" : valStr} onChange={(e) => onUpdate({ value: e.target.value })} />
+      </div>
+    )}
+
+    {needsValue(cond.op) && col.kind !== "enum" && col.kind !== "list" && col.kind !== "date" && (
+      <input autoFocus className="input h-8 w-full" aria-label={`${col.label}的值`}
+        type={col.kind === "number" ? "number" : "text"} value={valStr}
+        placeholder="输入筛选值" onChange={(e) => onUpdate({ value: e.target.value })} />
+    )}
+  </div>;
+}
+
+/** 排序面板：无规则时直接列出可排序字段，一点即排 */
 function SortPanel({ cols, view, update }: { cols: DataCol[]; view: TableView; update: (p: Partial<TableView>) => void }) {
   const set = (i: number, patch: Partial<SortRule>) => update({ sorts: view.sorts.map((s, j) => (j === i ? { ...s, ...patch } : s)) });
   const unused = cols.filter((c) => !view.sorts.some((s) => s.key === c.key));
+  if (!view.sorts.length) {
+    return <div className="flex flex-col gap-0.5 p-1">
+      <div className="px-2 py-1 text-2xs text-faint">选择要排序的列</div>
+      {cols.map((c) => {
+        const Icon = colIcon(c);
+        const defaultDir: SortRule["dir"] = c.kind === "number" || c.kind === "date" ? "desc" : "asc";
+        return <button key={c.key} type="button" className="popover-action w-full"
+          onClick={() => update({ sorts: [{ key: c.key, dir: defaultDir }] })}>
+          <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+          <span className="min-w-0 flex-1 truncate text-left">{c.label}</span>
+          <span className="text-2xs text-faint">{defaultDir === "desc" ? "降序" : "升序"}</span>
+        </button>;
+      })}
+    </div>;
+  }
   return <div className="flex flex-col gap-2 p-1">
     {view.sorts.map((s, i) => <div key={s.key} className="flex items-center gap-1.5">
       <span className="w-8 shrink-0 text-2xs text-faint">{i === 0 ? "按" : "再按"}</span>
@@ -332,7 +518,28 @@ function SortPanel({ cols, view, update }: { cols: DataCol[]; view: TableView; u
   </div>;
 }
 
-function ColumnsPanel({ cols, primaryKey, hidden, update, onCreate }: { cols: DataCol[]; primaryKey: string; hidden: ReadonlySet<string>; update: (p: Partial<TableView>) => void; onCreate?: () => void }) {
+function GroupPanel({ layout, groupable, current, onPick }: {
+  layout: TableLayoutId; groupable: DataCol[]; current: string | null | undefined; onPick: (key: string | null) => void;
+}) {
+  return <div role="menu" aria-label="分组字段" className="flex flex-col gap-0.5 p-0.5">
+    {layout === "table" && <CheckItem on={!current} onClick={() => onPick(null)}>不分组</CheckItem>}
+    {groupable.map((c) => {
+      const Icon = colIcon(c);
+      const on = current === c.key;
+      return <button key={c.key} type="button" role="menuitemradio" aria-checked={on} className="popover-action w-full" onClick={() => onPick(c.key)}>
+        <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-left">{c.label}</span>
+        {on && <Check className="h-4 w-4 shrink-0 text-primary" aria-hidden />}
+      </button>;
+    })}
+  </div>;
+}
+
+function ColumnsPanel({ layout, cols, primaryKey, hidden, cardFields, groupBy, update, onCreate }: {
+  layout: TableLayoutId; cols: DataCol[]; primaryKey: string; hidden: ReadonlySet<string>;
+  cardFields?: string[]; groupBy?: string | null;
+  update: (p: Partial<TableView>) => void; onCreate?: () => void;
+}) {
   const [drag, setDrag] = useState<string | null>(null);
   const move = (from: string, to: string) => {
     if (from === to) return;
@@ -340,6 +547,34 @@ function ColumnsPanel({ cols, primaryKey, hidden, update, onCreate }: { cols: Da
     keys.splice(keys.indexOf(to), 0, from);
     update({ order: keys });
   };
+
+  // 看板 / 画廊模式下，字段开关直接控制卡片上展示哪些属性（view.card_fields）
+  if (layout === "board" || layout === "gallery") {
+    const candidates = cols.filter((c) => c.key !== primaryKey && (layout !== "board" || c.key !== groupBy));
+    const effective = new Set(cardFields?.length ? cardFields : candidates.slice(0, 4).map((c) => c.key));
+    const toggleCard = (key: string, on: boolean) => {
+      const next = candidates.map((c) => c.key).filter((k) => (k === key ? on : effective.has(k)));
+      update({ card_fields: next });
+    };
+    return <div className="flex flex-col p-1">
+      <div className="mb-1 flex items-center gap-2 px-1">
+        <span className="flex-1 text-2xs tabular-nums text-faint">卡片显示 {effective.size} / {candidates.length} 字段</span>
+        <button type="button" className="text-action text-2xs" onClick={() => update({ card_fields: candidates.map((c) => c.key) })}>全选</button>
+      </div>
+      <ul aria-label="卡片字段">
+        {candidates.map((c) => {
+          const Icon = colIcon(c);
+          return <li key={c.key} className="flex h-9 items-center gap-2 rounded-md px-1.5 hover:bg-hover">
+            <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{c.label}</span>
+            <Switch label={`卡片显示 ${c.label}`} checked={effective.has(c.key)} onChange={(on) => toggleCard(c.key, on)} />
+          </li>;
+        })}
+      </ul>
+      {onCreate && <><MenuSep /><MenuItem icon={Plus} onClick={onCreate}>新建字段</MenuItem></>}
+    </div>;
+  }
+
   return <div className="flex flex-col p-1">
     <div className="mb-1 flex items-center gap-2 px-1">
       <span className="flex-1 text-2xs tabular-nums text-faint">{cols.length - hidden.size} / {cols.length} 列显示</span>
@@ -348,7 +583,7 @@ function ColumnsPanel({ cols, primaryKey, hidden, update, onCreate }: { cols: Da
     </div>
     <ul aria-label="列">
       {cols.map((c) => {
-        const Icon = KIND_ICON[c.kind];
+        const Icon = colIcon(c);
         const fixed = c.key === primaryKey;
         return <li key={c.key} draggable={!fixed} onDragStart={() => setDrag(c.key)} onDragEnd={() => setDrag(null)}
           onDragOver={(e) => { if (drag && !fixed) e.preventDefault(); }} onDrop={() => { if (drag) move(drag, c.key); setDrag(null); }}
@@ -395,21 +630,70 @@ function ViewNameInput({ initial, onDone }: { initial: string; onDone: (name: st
 
 // ---------------------------------------------------------------- 单元格编辑与批量修改
 
-/** 单元格就地编辑：Enter 或离开保存，Esc 取消；选项类改完即存 */
-function EditCell({ spec, value, height, onSave, onCancel }: { spec: FieldSpec; value: unknown; height: number; onSave: (v: unknown, original: unknown) => void; onCancel: () => void }) {
-  // 开始编辑时的值：保存时据此判断有没有改动、别人是否已经改过
+type MoveDir = "next" | "prev" | "down";
+
+/** 单元格就地编辑：单选立即展开彩色浮层一点即选；文本/数字/日期支持 Tab 切列与 Enter 下移行 */
+function EditCell({ spec, value, height, onSave, onCancel }: {
+  spec: FieldSpec; value: unknown; height: number;
+  onSave: (v: unknown, original: unknown, move?: MoveDir) => void;
+  onCancel: () => void;
+}) {
   const [original] = useState(value);
   const [draft, setDraft] = useState(value);
   const box = useRef<HTMLDivElement>(null);
+  const [anchorEl, setAnchorEl] = useState<HTMLDivElement | null>(null);
   const kind = fieldKind(spec);
   const instant = kind === "enum" || kind === "bool";
   const problem = valueProblem(spec, draft);
-  const commit = (v = draft) => { if (!valueProblem(spec, v)) onSave(v, original); };
+  const commit = (v = draft, move?: MoveDir) => { if (!valueProblem(spec, v)) onSave(v, original, move); };
+
+  // 单选字段：点入单元格即展开彩色选项列表，1 次点击完成切换
+  if (kind === "enum" && spec.options?.length) {
+    const current = isEmptyValue(value) ? "" : String(value);
+    return <div ref={setAnchorEl} style={{ height: height - 1 }}
+      className="relative -mx-2 flex items-center bg-panel px-2 ring-2 ring-inset ring-primary"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancel(); }
+        if (e.key === "Tab") { e.preventDefault(); onSave(original, original, e.shiftKey ? "prev" : "next"); }
+      }}>
+      {current ? <Pill tone={optionTone(spec, current) ?? "gray"}>{current}</Pill> : <span className="text-2xs text-faint">请选择</span>}
+      {anchorEl && (
+        <Floating anchor={anchorEl} onClose={onCancel} width={200} label={`选择 ${spec.label}`}>
+          <div role="menu" className="flex flex-col gap-0.5">
+            {spec.options.map((opt) => (
+              <button key={opt} type="button" role="menuitemradio" aria-checked={current === opt}
+                className="popover-action w-full" onClick={() => onSave(opt, original)}>
+                <span className="min-w-0 flex-1 text-left"><Pill tone={optionTone(spec, opt) ?? "gray"}>{opt}</Pill></span>
+                {current === opt && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+              </button>
+            ))}
+            {!spec.required && current && (
+              <>
+                <MenuSep />
+                <button type="button" role="menuitem" className="popover-action w-full text-muted" onClick={() => onSave(null, original)}>
+                  <X className="h-3.5 w-3.5" aria-hidden />清空
+                </button>
+              </>
+            )}
+          </div>
+        </Floating>
+      )}
+    </div>;
+  }
+
   return <div ref={box} style={{ height: height - 1 }} className="relative -mx-2 flex items-center bg-panel px-1 ring-2 ring-inset ring-primary"
     onClick={(e) => e.stopPropagation()}
     onKeyDown={(e) => {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancel(); }
-      if (e.key === "Enter" && !instant && !e.nativeEvent.isComposing && kind !== "tags" && kind !== "multi") { e.preventDefault(); commit(); }
+      if (e.key === "Tab" && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        commit(draft, e.shiftKey ? "prev" : "next");
+      }
+      if (e.key === "Enter" && !instant && !e.nativeEvent.isComposing && kind !== "tags" && kind !== "multi") {
+        e.preventDefault();
+        commit(draft, "down");
+      }
     }}
     onBlur={(e) => {
       const next = e.relatedTarget as Element | null;
@@ -497,8 +781,9 @@ function groupRows<R>(rows: readonly R[], col: DataCol, raw: (row: R) => unknown
 // ---------------------------------------------------------------- 组件
 
 type Panel =
-  | { kind: "filter" | "sort" | "columns" | "view" | "newView"; anchor: HTMLElement }
-  | { kind: "header" | "agg"; anchor: HTMLElement; key: string };
+  | { kind: "filter" | "sort" | "group" | "columns" | "view" | "newView"; anchor: HTMLElement }
+  | { kind: "header" | "agg"; anchor: HTMLElement; key: string }
+  | { kind: "cond"; anchor: HTMLElement; condId: string };
 
 export interface DataTableHeaderInfo { shown: number; total: number; countText: string }
 
@@ -546,6 +831,9 @@ export interface DataTableProps<R> {
   onBulkPatchRow?: (row: R, spec: FieldSpec, value: unknown) => Promise<void>;
   onBulkDeleteRows?: (rows: R[]) => void | Promise<void>;
   onRowDelete?: (row: R) => void;
+  onRowDuplicate?: (row: R) => void | Promise<void>;
+  /** 表格底部「+ 新建」行内极速输入主列创建记录 */
+  onInlineAdd?: (title: string, prefill?: Record<string, unknown>) => Promise<void>;
   renderMobileCard?: (row: R) => ReactNode;
   mobileCardHeight?: number;
   /** 桌面表格模式；默认按屏幕宽度判断 */
@@ -568,7 +856,7 @@ export interface DataTableProps<R> {
 
 export default function DataTable<R>(props: DataTableProps<R>) {
   const {
-    storageKey, rows, cols, rowKey, rowLabel, cellValue, searchText, renderCell, canEditCell, onSaveCell, onRowClick, onOpenPeek, onQuickAdd,
+    storageKey, rows, cols, rowKey, rowLabel, cellValue, searchText, renderCell, canEditCell, onSaveCell, onRowClick, onOpenPeek, onQuickAdd, onInlineAdd, onRowDuplicate,
     canEditFields = false, embedded = false,
   } = props;
   const wide = useMedia("(min-width: 768px)");
@@ -594,12 +882,14 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   const [editing, setEditing] = useState<{ ref: string; key: string } | null>(null);
   const [pending, setPending] = useState<Record<string, unknown>>({});
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const lastCheckIdx = useRef<number | null>(null);
   const [bulk, setBulk] = useState<"edit" | "delete" | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [naming, setNaming] = useState<{ id: string } | null>(null);
   const [resizing, setResizing] = useState<{ key: string; x: number; w: number } | null>(null);
   const [dragCol, setDragCol] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [inlineAdding, setInlineAdding] = useState<{ prefill?: Record<string, unknown>; text: string; busy: boolean } | null>(null);
 
   const colByKey = useMemo(() => new Map(cols.map((c) => [c.key, c])), [cols]);
   const primaryCol = colByKey.get(primaryKey);
@@ -646,12 +936,43 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   const dateCols = useMemo(() => allOrdered.filter((c) => c.kind === "date"), [allOrdered]);
   const groupCol = layout === "table" && view.group_by ? colByKey.get(view.group_by) : undefined;
   const groups = useMemo(() => (groupCol ? groupRows(shown, groupCol, (r) => rawOf(r, groupCol.key)) : null), [shown, groupCol, rawOf]);
+  const flatShown = useMemo(() => (groups ? groups.flatMap((g) => g.rows) : shown), [groups, shown]);
   const list = useVisibleRows(groups ? 0 : shown.length, docked && layout === "table" ? rowH : props.mobileCardHeight ?? CARD_H);
   const visible = shown.slice(list.start, list.end);
 
   const editable = (row: R, col: DataCol) => !!onSaveCell && !!col.spec && !!canEditCell?.(row, col);
-  const save = async (row: R, col: DataCol, value: unknown, original: unknown) => {
+
+  const moveFocus = (row: R, col: DataCol, dir: MoveDir) => {
+    const rIdx = flatShown.findIndex((r) => rowKey(r) === rowKey(row));
+    const cIdx = shownCols.findIndex((c) => c.key === col.key);
+    if (rIdx < 0 || cIdx < 0) return;
+    if (dir === "down") {
+      for (let r = rIdx + 1; r < flatShown.length; r++) {
+        if (editable(flatShown[r], col)) {
+          setEditing({ ref: rowKey(flatShown[r]), key: col.key });
+          return;
+        }
+      }
+      return;
+    }
+    const step = dir === "next" ? 1 : -1;
+    let r = rIdx, c = cIdx + step;
+    while (r >= 0 && r < flatShown.length) {
+      while (c >= 0 && c < shownCols.length) {
+        if (editable(flatShown[r], shownCols[c])) {
+          setEditing({ ref: rowKey(flatShown[r]), key: shownCols[c].key });
+          return;
+        }
+        c += step;
+      }
+      r += step;
+      c = step > 0 ? 0 : shownCols.length - 1;
+    }
+  };
+
+  const save = async (row: R, col: DataCol, value: unknown, original: unknown, move?: MoveDir) => {
     setEditing(null);
+    if (move) moveFocus(row, col, move);
     if (!onSaveCell || same(value, original)) return;
     // 编辑期间别人已经改了这一格：不覆盖，显示最新值让用户重新决定
     if (!same(cellValue(row, col), original)) {
@@ -671,7 +992,24 @@ export default function DataTable<R>(props: DataTableProps<R>) {
 
   const selectedRows = shown.filter((r) => selected.has(rowKey(r)));
   const allChecked = shown.length > 0 && selectedRows.length === shown.length;
-  const toggleRow = (key: string) => setSelected((s) => { const n = new Set(s); if (n.has(key)) n.delete(key); else n.add(key); return n; });
+  const toggleRow = (key: string, idx: number, shiftKey: boolean) => {
+    setSelected((s) => {
+      const n = new Set(s);
+      if (shiftKey && lastCheckIdx.current !== null && flatShown.length > 0) {
+        const [a, b] = [Math.min(lastCheckIdx.current, idx), Math.max(lastCheckIdx.current, idx)];
+        const turnOn = !s.has(key);
+        for (let i = a; i <= b; i++) {
+          const rk = rowKey(flatShown[i]);
+          if (turnOn) n.add(rk); else n.delete(rk);
+        }
+      } else {
+        if (n.has(key)) n.delete(key); else n.add(key);
+      }
+      return n;
+    });
+    lastCheckIdx.current = idx;
+  };
+
   const exportCsv = () => {
     const out = selectedRows.length ? selectedRows : shown;
     const text = (row: R, col: DataCol) => {
@@ -688,8 +1026,26 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   const clearAll = () => { update({ conds: [] }); setQ(""); };
   const sortBy = (key: string, dir: SortRule["dir"]) => update({ sorts: [{ key, dir }, ...view.sorts.filter((s) => s.key !== key)] });
   const filterBy = (col: DataCol, anchor: HTMLElement) => {
-    update({ conds: [...view.conds, { id: newCondId(), key: col.key, op: OPS[col.kind][0], value: "" }] });
-    setPanel({ kind: "filter", anchor });
+    const existing = view.conds.find((c) => c.key === col.key);
+    if (existing) {
+      setPanel({ kind: "cond", anchor, condId: existing.id });
+      return;
+    }
+    const id = newCondId();
+    update({ conds: [...view.conds, { id, key: col.key, op: OPS[col.kind][0], value: "" }] });
+    setPanel({ kind: "cond", anchor, condId: id });
+  };
+  const autoFitCol = (col: DataCol) => {
+    let maxLen = col.label.length * 14 + 48;
+    for (const row of shown.slice(0, 80)) {
+      const text = csvText(col, rawOf(row, col.key));
+      // 中文字符按 13px，英文数字按 8px 估算
+      let px = 32;
+      for (const ch of text.slice(0, 40)) px += ch.charCodeAt(0) > 127 ? 13 : 8;
+      if (px > maxLen) maxLen = px;
+    }
+    const nextW = Math.max(88, Math.min(420, Math.round(maxLen)));
+    update({ widths: { ...view.widths, [col.key]: nextW } });
   };
   const moveCol = (from: string, to: string) => {
     if (from === to || from === primaryKey || to === primaryKey) return;
@@ -735,6 +1091,7 @@ export default function DataTable<R>(props: DataTableProps<R>) {
         ...(view.card_fields?.includes(key) ? { card_fields: view.card_fields.filter((k) => k !== key) } : {}),
       });
     },
+    activeViewId: () => view.id,
   };
   const handleRef = useRef(handle);
   handleRef.current = handle;
@@ -742,7 +1099,13 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   exportRefFn.current = exportCsv;
   useEffect(() => {
     const viewRef = props.viewActionsRef, exportRef = props.exportRef;
-    if (viewRef) viewRef.current = { revealColumn: (k, a) => handleRef.current.revealColumn(k, a), pruneColumn: (k) => handleRef.current.pruneColumn(k) };
+    if (viewRef) {
+      viewRef.current = {
+        revealColumn: (k, a) => handleRef.current.revealColumn(k, a),
+        pruneColumn: (k) => handleRef.current.pruneColumn(k),
+        activeViewId: () => handleRef.current.activeViewId?.() ?? DEFAULT_VIEW_ID,
+      };
+    }
     if (exportRef) exportRef.current = () => exportRefFn.current();
     return () => { if (viewRef) viewRef.current = null; if (exportRef) exportRef.current = null; };
   }, [props.viewActionsRef, props.exportRef]);
@@ -756,46 +1119,60 @@ export default function DataTable<R>(props: DataTableProps<R>) {
     return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
   }, [resizing]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const togglePanel = (kind: "filter" | "sort" | "columns", e: React.MouseEvent<HTMLElement>) => {
+  const togglePanel = (kind: "filter" | "sort" | "group" | "columns", e: MouseEvent<HTMLElement>) => {
     const anchor = e.currentTarget; // 事件派发完 currentTarget 会被清空，先取出来
     setPanel((p) => (p?.kind === kind ? null : { kind, anchor }));
   };
   const headerCol = panel?.kind === "header" ? colByKey.get(panel.key) : undefined;
   const aggCol = panel?.kind === "agg" ? colByKey.get(panel.key) : undefined;
-  const trailing = canEditFields || !!props.onRowDelete;
+  const editingCond = panel?.kind === "cond" ? view.conds.find((c) => c.id === panel.condId) : undefined;
+  const editingCondCol = editingCond ? colByKey.get(editingCond.key) : undefined;
+  const trailing = canEditFields || !!props.onRowDelete || !!onRowDuplicate;
   const colCount = 1 + shownCols.length + (trailing ? 1 : 0);
   const tableWidth = CHECK_W + shownCols.reduce((n, c) => n + colWidth(c, view.widths, primaryKey), 0) + (trailing ? TRAIL_W : 0);
   const countText = shown.length === total ? `${total} ${unit}` : `${shown.length} / ${total} ${unit}`;
   const info: DataTableHeaderInfo = { shown: shown.length, total, countText };
-  const chip = "user-chip max-w-full rounded-md pl-2.5 pr-1.5 [@media(pointer:coarse)]:min-h-11";
-  const condText = (cond: Cond) => {
-    const v = Array.isArray(cond.value) ? cond.value.join("、") : cond.value;
-    return `${OP_LABEL[cond.op]}${needsValue(cond.op) && v ? ` ${v}` : ""}`;
+  const liveConds = useMemo(() => view.conds.filter(isComplete), [view.conds]);
+
+  const condText = (col: DataCol, cond: Cond) => {
+    const raw = Array.isArray(cond.value) ? cond.value.join("、") : cond.value;
+    if (col.kind === "date" && typeof cond.value === "string" && isDatePreset(cond.value)) {
+      const label = datePresetLabel(cond.value) ?? cond.value;
+      return cond.op === "eq" ? label : `${opLabel(col.kind, cond.op)} ${label}`;
+    }
+    return `${opLabel(col.kind, cond.op)}${needsValue(cond.op) && raw ? ` ${raw}` : ""}`;
   };
 
   // ---------------- 表格行
 
-  const renderRow = (row: R, ariaIndex: number, keyPrefix = "") => {
+  const renderRow = (row: R, ariaIndex: number, flatIdx: number, keyPrefix = "") => {
     const key = rowKey(row);
     const checked = selected.has(key);
     return <tr key={keyPrefix + key} aria-rowindex={ariaIndex} aria-selected={checked} onClick={onRowClick ? () => onRowClick(row) : undefined}
       className={cx("group/tr", DENSITY_ROW[density], !onRowClick && "!cursor-default", props.rowClassName?.(row), checked && "[&>td]:!bg-primary-soft/40")}>
-      <td className="sticky left-0 z-[5] !px-0 text-center" onClick={(e) => e.stopPropagation()}>
-        <input type="checkbox" className="align-middle" aria-label={`选择 ${rowLabel(row)}`} checked={checked} onChange={() => toggleRow(key)} />
+      <td className="sticky left-0 z-[5] !px-0 text-center" onClick={(e) => { e.stopPropagation(); toggleRow(key, flatIdx, e.shiftKey); }}>
+        <input type="checkbox" className="align-middle" aria-label={`选择 ${rowLabel(row)}`} checked={checked} readOnly />
       </td>
       {shownCols.map((col) => {
         const value = cell(row, col.key)?.raw;
         const canEdit = editable(row, col);
         const isEditing = editing?.ref === key && editing.key === col.key;
         const isPrimary = col.key === primaryKey;
+        const quickInteractive = canEdit && col.spec && (col.spec.type === "bool" || col.spec.format === "rating");
         const custom = renderCell?.(row, col, value);
         const content = isEditing && col.spec
-          ? <EditCell spec={col.spec} value={value} height={rowH} onCancel={() => setEditing(null)} onSave={(v, original) => void save(row, col, v, original)} />
-          : custom !== undefined ? custom : col.spec ? <RichCell spec={col.spec} value={value} /> : plainText(value);
+          ? <EditCell spec={col.spec} value={value} height={rowH} onCancel={() => setEditing(null)} onSave={(v, original, move) => void save(row, col, v, original, move)} />
+          : custom !== undefined ? custom : col.spec
+            ? <RichCell spec={col.spec} value={value} onQuickChange={quickInteractive ? (next) => void save(row, col, next, value) : undefined} />
+            : plainText(value);
         return <td key={col.key} style={isPrimary ? { left: CHECK_W } : undefined}
-          className={cx(isPrimary && "sticky z-[5] !pl-3 font-medium", isEditing && "!overflow-visible", canEdit && "cursor-text", (col.kind === "number" || col.kind === "date") && "tabular-nums")}
+          className={cx(isPrimary && "sticky z-[5] !pl-3 font-medium", isEditing && "!overflow-visible", canEdit && !quickInteractive && "cursor-text", (col.kind === "number" || col.kind === "date") && "tabular-nums")}
           title={isEditing || value === undefined || col.kind === "bool" || !col.spec || isEmptyValue(value) ? undefined : formatValue(col.spec, value)}
-          onClick={(e) => { if (!canEdit) return; e.stopPropagation(); setEditing({ ref: key, key: col.key }); }}>
+          onClick={(e) => {
+            if (!canEdit || quickInteractive) return;
+            e.stopPropagation();
+            setEditing({ ref: key, key: col.key });
+          }}>
           {content}
           {isPrimary && onOpenPeek && !isEditing && <button type="button" aria-label={`打开 ${rowLabel(row)}`}
             onClick={(e) => { e.stopPropagation(); onOpenPeek(row); }}
@@ -803,9 +1180,13 @@ export default function DataTable<R>(props: DataTableProps<R>) {
             <PanelRightOpen className="h-3.5 w-3.5" aria-hidden />打开</button>}
         </td>;
       })}
-      {trailing && <td className="!px-0 text-center" onClick={(e) => e.stopPropagation()}>
-        {props.onRowDelete && <button type="button" className="icon-btn h-7 w-7 opacity-0 focus-visible:opacity-100 group-hover/tr:opacity-100" aria-label={`删除 ${rowLabel(row)}`}
-          onClick={() => props.onRowDelete?.(row)}><Trash2 className="h-3.5 w-3.5" /></button>}
+      {trailing && <td className="!px-0.5 text-center" onClick={(e) => e.stopPropagation()}>
+        <div className="inline-flex items-center justify-center opacity-0 transition-opacity focus-within:opacity-100 group-hover/tr:opacity-100">
+          {onRowDuplicate && <button type="button" className="icon-btn h-6 w-6" aria-label={`复制 ${rowLabel(row)}`} title="复制记录"
+            onClick={() => void onRowDuplicate(row)}><Copy className="h-3 w-3" /></button>}
+          {props.onRowDelete && <button type="button" className="icon-btn h-6 w-6 hover:text-danger" aria-label={`删除 ${rowLabel(row)}`} title="删除"
+            onClick={() => props.onRowDelete?.(row)}><Trash2 className="h-3 w-3" /></button>}
+        </div>
       </td>}
     </tr>;
   };
@@ -822,21 +1203,57 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   const prefillFor = (col: DataCol, g: Group<R>): Record<string, unknown> | undefined =>
     g.key === EMPTY_GROUP || !col.spec ? undefined : { [col.spec.name]: col.kind === "list" ? [g.value] : g.value };
 
-  const quickAddRow = (prefill?: Record<string, unknown>, rowKeyName = "quick-add") => onQuickAdd && <tr key={rowKeyName} className="!cursor-default">
+  const submitInlineAdd = async () => {
+    if (!inlineAdding || !onInlineAdd || inlineAdding.busy) return;
+    const text = inlineAdding.text.trim();
+    if (!text) { setInlineAdding(null); return; }
+    setInlineAdding((cur) => cur ? { ...cur, busy: true } : null);
+    try {
+      await onInlineAdd(text, inlineAdding.prefill);
+      setInlineAdding({ prefill: inlineAdding.prefill, text: "", busy: false });
+    } catch (e) {
+      toast(`新增失败：${errText(e)}`, "error");
+      setInlineAdding((cur) => cur ? { ...cur, busy: false } : null);
+    }
+  };
+
+  const quickAddRow = (prefill?: Record<string, unknown>, rowKeyName = "quick-add") => (onInlineAdd || onQuickAdd) && <tr key={rowKeyName} className="!cursor-default">
     <td colSpan={colCount} className="!border-r-0 !p-0">
-      <button type="button" className="sticky left-0 flex h-full w-fit items-center gap-1.5 rounded-md px-3 text-[13px] text-faint transition-colors hover:text-fg"
-        onClick={() => onQuickAdd(prefill)}><Plus className="h-3.5 w-3.5" aria-hidden />新建</button>
+      {inlineAdding && onInlineAdd ? (
+        <div className="sticky left-0 flex h-9 w-[min(420px,calc(100vw-48px))] items-center gap-2 px-3">
+          <Plus className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
+          <input
+            autoFocus
+            disabled={inlineAdding.busy}
+            className="h-7 min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint"
+            placeholder={`输入${primaryCol?.label ?? "名称"}，按 Enter 创建…`}
+            value={inlineAdding.text}
+            onChange={(e) => setInlineAdding((cur) => cur ? { ...cur, text: e.target.value } : null)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void submitInlineAdd(); }
+              if (e.key === "Escape") { e.preventDefault(); setInlineAdding(null); }
+            }}
+            onBlur={() => { if (!inlineAdding.text.trim()) setInlineAdding(null); }}
+          />
+          {inlineAdding.busy && <Spinner className="h-3.5 w-3.5 text-muted" />}
+        </div>
+      ) : (
+        <button type="button" className="sticky left-0 flex h-full w-fit items-center gap-1.5 rounded-md px-3 text-[13px] text-faint transition-colors hover:text-fg"
+          onClick={() => onInlineAdd ? setInlineAdding({ prefill, text: "", busy: false }) : onQuickAdd?.(prefill)}>
+          <Plus className="h-3.5 w-3.5" aria-hidden />新建
+        </button>
+      )}
     </td>
   </tr>;
 
   const footer = <tfoot className="group/tf">
     <tr>
-      <td className="sticky bottom-0 left-0 z-[7] !h-9 !border-b-0 !border-r-0 border-t border-line" />
+      <td className="sticky bottom-0 left-0 z-[7] !h-9 !border-b-0 !border-r-0 border-t border-line bg-panel" />
       {shownCols.map((col) => {
         const agg = view.aggregations?.[col.key];
         const isPrimary = col.key === primaryKey;
         return <td key={col.key} style={isPrimary ? { left: CHECK_W } : undefined}
-          className={cx("sticky bottom-0 !h-9 !border-b-0 !border-r-0 border-t border-line !p-0", isPrimary ? "z-[7]" : "z-[6]")}>
+          className={cx("sticky bottom-0 !h-9 !border-b-0 !border-r-0 border-t border-line bg-panel !p-0", isPrimary ? "z-[7]" : "z-[6]")}>
           <button type="button" aria-haspopup="menu" aria-label={`${col.label} 计算`} onClick={(e) => { const anchor = e.currentTarget; setPanel({ kind: "agg", anchor, key: col.key }); }}
             className={cx("flex h-full w-full min-w-0 items-center justify-end gap-1.5 px-2 text-[12px] transition-[opacity,background-color] hover:bg-hover",
               !agg && "text-faint opacity-0 focus-visible:opacity-100 group-hover/tf:opacity-100")}>
@@ -850,6 +1267,7 @@ export default function DataTable<R>(props: DataTableProps<R>) {
     </tr>
   </tfoot>;
 
+  let groupFlatCursor = 0;
   const table = <table className="db-table" aria-rowcount={shown.length + 1} style={{ minWidth: "100%", width: tableWidth }}>
     <colgroup>
       <col style={{ width: CHECK_W }} />
@@ -863,7 +1281,7 @@ export default function DataTable<R>(props: DataTableProps<R>) {
           onChange={() => setSelected(allChecked ? new Set() : new Set(shown.map(rowKey)))} />
       </th>
       {shownCols.map((col) => {
-        const Icon = KIND_ICON[col.kind];
+        const Icon = colIcon(col);
         const sort = view.sorts.find((s) => s.key === col.key);
         const isPrimary = col.key === primaryKey;
         return <th key={col.key} scope="col" style={isPrimary ? { left: CHECK_W } : undefined}
@@ -883,7 +1301,8 @@ export default function DataTable<R>(props: DataTableProps<R>) {
             <span className="min-w-0 truncate" title={col.label}>{col.label}</span>
             {sort && (sort.dir === "asc" ? <ArrowUp className="h-3 w-3 shrink-0 text-primary" aria-hidden /> : <ArrowDown className="h-3 w-3 shrink-0 text-primary" aria-hidden />)}
           </button>
-          <span role="separator" aria-orientation="vertical" aria-label={`调整 ${col.label} 列宽`}
+          <span role="separator" aria-orientation="vertical" aria-label={`调整 ${col.label} 列宽`} title="拖拽调宽，双击自动适配"
+            onDoubleClick={(e) => { e.stopPropagation(); autoFitCol(col); }}
             onPointerDown={(e) => { e.preventDefault(); setResizing({ key: col.key, x: e.clientX, w: colWidth(col, view.widths, primaryKey) }); }}
             className={cx("absolute -right-1 top-0 z-10 h-full w-2 cursor-col-resize after:absolute after:inset-y-1.5 after:left-[3px] after:w-0.5 after:rounded after:bg-primary after:opacity-0 hover:after:opacity-70", resizing?.key === col.key && "after:opacity-100")} />
         </th>;
@@ -898,6 +1317,8 @@ export default function DataTable<R>(props: DataTableProps<R>) {
         const ck = `${view.id}\0${g.key}`;
         const open = !collapsed.has(ck);
         const prefill = prefillFor(groupCol, g);
+        const startIdx = groupFlatCursor;
+        groupFlatCursor += g.rows.length;
         return [
           <tr key={`g:${g.key}`} className="group/grp !cursor-default">
             <td colSpan={colCount} className="!h-10 !border-r-0 !p-0">
@@ -914,11 +1335,11 @@ export default function DataTable<R>(props: DataTableProps<R>) {
               </div>
             </td>
           </tr>,
-          ...(open ? g.rows.map((row, i) => renderRow(row, i + 2, `${g.key}:`)) : []),
+          ...(open ? g.rows.map((row, i) => renderRow(row, i + 2, startIdx + i, `${g.key}:`)) : []),
         ];
       }) : <>
         {list.before > 0 && <tr aria-hidden style={{ height: list.before }} />}
-        {visible.map((row, i) => renderRow(row, list.start + i + 2))}
+        {visible.map((row, i) => renderRow(row, list.start + i + 2, list.start + i))}
         {list.after > 0 && <tr aria-hidden style={{ height: list.after }} />}
         {quickAddRow()}
       </>}
@@ -955,7 +1376,7 @@ export default function DataTable<R>(props: DataTableProps<R>) {
     rows: shown, cols: layoutCols, primaryKey, view, updateView: update, rowKey, rowLabel,
     getRaw: rawOf, getBody: props.getRowBody, renderCustomCell: renderCell,
     canEditCell: onSaveCell ? editable : undefined,
-    onSaveCell: onSaveCell ? save : undefined,
+    onSaveCell: onSaveCell ? (r, c, next, orig) => save(r, c, next, orig) : undefined,
     onOpenRow: onOpenPeek ?? onRowClick, onQuickAdd, embedded,
   };
 
@@ -972,7 +1393,7 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   else if (layout === "calendar") body = <CalendarLayout {...layoutProps} />;
   else body = docked ? table : mobileList;
 
-  // ---------------- 顶栏、视图标签
+  // ---------------- 顶栏、视图标签与高频工具
 
   const viewTabs = <div role="tablist" aria-label="视图" className="flex min-w-0 items-stretch gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
     {views.views.map((v) => {
@@ -998,42 +1419,86 @@ export default function DataTable<R>(props: DataTableProps<R>) {
   const searchPlaceholder = props.searchPlaceholder ?? `搜索${noun}`;
   const searchInput = (className: string, autoFocus = false) => <label className={cx("relative block", className)}>
     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
-    <input autoFocus={autoFocus} className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder={searchPlaceholder} aria-label={searchPlaceholder}
-      name={props.searchInputName ?? "table-search"} type="search" value={q} onChange={(e) => setQ(e.target.value)}
+    <input autoFocus={autoFocus} className="input h-7 border-transparent bg-hover pl-8 pr-6 text-[12.5px] focus:bg-panel" placeholder={searchPlaceholder} aria-label={searchPlaceholder}
+      name={props.searchInputName ?? "table-search"} type="text" value={q} onChange={(e) => setQ(e.target.value)}
       onBlur={() => { if (!q) setSearchOpen(false); }} onKeyDown={(e) => { if (e.key === "Escape") { setQ(""); setSearchOpen(false); } }} />
+    {q && (
+      <button type="button" className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-0.5 text-faint hover:text-fg"
+        aria-label="清除搜索" onMouseDown={(e) => e.preventDefault()} onClick={() => setQ("")}>
+        <X className="h-3 w-3" aria-hidden />
+      </button>
+    )}
   </label>;
-  const toolBtn = "btn-ghost h-8 shrink-0 px-2";
+
+  const activeGroupCol = (layout === "table" || layout === "board") && view.group_by ? colByKey.get(view.group_by) : undefined;
+  const toolBtn = "btn-ghost h-7 shrink-0 px-2 text-[12.5px]";
   const tools = (compact: boolean) => <>
-    <button type="button" className={cx(toolBtn, view.conds.length > 0 && "text-primary")} aria-label={compact ? "筛选" : undefined} title={compact ? "筛选" : undefined}
+    {searchOpen || q ? searchInput(compact ? "w-36" : "w-44", true)
+      : <button type="button" className="icon-btn h-7 w-7 shrink-0" aria-label={searchPlaceholder} title={searchPlaceholder} onClick={() => setSearchOpen(true)}><Search className="h-3.5 w-3.5" /></button>}
+    <button type="button" className={cx(toolBtn, liveConds.length > 0 && "text-primary")} aria-label={compact ? "筛选" : undefined} title={compact ? "筛选" : undefined}
       aria-expanded={panel?.kind === "filter"} onClick={(e) => togglePanel("filter", e)}>
-      <ListFilter className="h-4 w-4" aria-hidden />{!compact && "筛选"}{view.conds.length > 0 && <span className="tabular-nums">{compact ? view.conds.length : ` ${view.conds.length}`}</span>}
+      <ListFilter className="h-3.5 w-3.5" aria-hidden />{!compact && "筛选"}{liveConds.length > 0 && <span className="tabular-nums">{compact ? liveConds.length : ` ${liveConds.length}`}</span>}
     </button>
     <button type="button" className={cx(toolBtn, view.sorts.length > 0 && "text-primary")} aria-label={compact ? "排序" : undefined} title={compact ? "排序" : undefined}
       aria-expanded={panel?.kind === "sort"} onClick={(e) => togglePanel("sort", e)}>
-      <ArrowDownUp className="h-4 w-4" aria-hidden />{!compact && "排序"}{view.sorts.length > 0 && <span className="tabular-nums">{compact ? view.sorts.length : ` ${view.sorts.length}`}</span>}
+      <ArrowDownUp className="h-3.5 w-3.5" aria-hidden />{!compact && "排序"}{view.sorts.length > 0 && <span className="tabular-nums">{compact ? view.sorts.length : ` ${view.sorts.length}`}</span>}
     </button>
-    {docked && <button type="button" className={toolBtn} aria-label={compact ? "字段" : undefined} title={compact ? "字段" : undefined}
-      aria-expanded={panel?.kind === "columns"} onClick={(e) => togglePanel("columns", e)}>
-      <Columns3 className="h-4 w-4" aria-hidden />{!compact && "字段"}
-    </button>}
+    {(layout === "table" || layout === "board") && groupable.length > 0 && (
+      <button type="button" className={cx(toolBtn, activeGroupCol && layout === "table" && "text-primary")} aria-label={compact ? "分组" : undefined} title={compact ? "分组" : undefined}
+        aria-expanded={panel?.kind === "group"} onClick={(e) => togglePanel("group", e)}>
+        <Rows3 className="h-3.5 w-3.5" aria-hidden />
+        {!compact && (activeGroupCol && layout === "table" ? `分组 · ${activeGroupCol.label}` : "分组")}
+      </button>
+    )}
+    {(docked || layout === "board" || layout === "gallery") && layout !== "calendar" && (
+      <button type="button" className={toolBtn} aria-label={compact ? "字段" : undefined} title={compact ? "字段" : undefined}
+        aria-expanded={panel?.kind === "columns"} onClick={(e) => togglePanel("columns", e)}>
+        <Columns3 className="h-3.5 w-3.5" aria-hidden />{!compact && (layout === "table" ? "字段" : "卡片字段")}
+      </button>
+    )}
   </>;
 
-  const chips = (view.conds.length > 0 || view.sorts.length > 0) && <div className={cx("flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line py-2", embedded ? "px-3" : "px-4 md:px-5")}>
-    {view.conds.map((cond) => {
+  const chips = (liveConds.length > 0 || view.sorts.length > 0) && <div className={cx("flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line py-1.5", embedded ? "px-3" : "px-4 md:px-5")}>
+    {liveConds.map((cond) => {
       const col = colByKey.get(cond.key);
       if (!col) return null;
-      return <button key={cond.id} type="button" className={chip} aria-label={`删除条件 ${col.label}${condText(cond)}`} onClick={() => update({ conds: view.conds.filter((c) => c.id !== cond.id) })}>
-        <span className="min-w-0 truncate"><span className="text-faint">{col.label}</span> {condText(cond)}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
-      </button>;
+      return <span key={cond.id} className="inline-flex max-w-full items-center overflow-hidden rounded-md border border-primary/25 bg-primary-soft/60 text-[12px] text-fg">
+        <button type="button" className="flex min-w-0 items-center gap-1 py-1 pl-2 pr-1.5 transition-colors hover:bg-primary/10"
+          title="点击修改筛选条件"
+          onClick={(e) => { const anchor = e.currentTarget; setPanel((p) => (p?.kind === "cond" && p.condId === cond.id ? null : { kind: "cond", anchor, condId: cond.id })); }}>
+          <span className="shrink-0 text-muted">{col.label}</span>
+          <span className="min-w-0 truncate font-medium text-primary">{condText(col, cond)}</span>
+        </button>
+        <button type="button" className="flex h-6 w-6 shrink-0 items-center justify-center text-muted transition-colors hover:bg-primary/10 hover:text-fg"
+          aria-label={`删除条件 ${col.label} ${condText(col, cond)}`}
+          onClick={() => { if (panel?.kind === "cond" && panel.condId === cond.id) setPanel(null); update({ conds: view.conds.filter((c) => c.id !== cond.id) }); }}>
+          <X className="h-3 w-3" aria-hidden />
+        </button>
+      </span>;
     })}
     {view.sorts.map((s) => {
       const col = colByKey.get(s.key);
       if (!col) return null;
-      return <button key={s.key} type="button" className={chip} aria-label={`取消按${col.label}排序`} onClick={() => update({ sorts: view.sorts.filter((x) => x.key !== s.key) })}>
-        <span className="min-w-0 truncate"><span className="text-faint">排序</span> {col.label} {s.dir === "asc" ? "↑" : "↓"}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
-      </button>;
+      return <span key={s.key} className="inline-flex max-w-full items-center overflow-hidden rounded-md border border-line bg-hover/70 text-[12px] text-fg">
+        <button type="button" className="flex min-w-0 items-center gap-1 py-1 pl-2 pr-1.5 transition-colors hover:bg-hover"
+          title="点击切换升序 / 降序"
+          onClick={() => sortBy(s.key, s.dir === "asc" ? "desc" : "asc")}>
+          <span className="shrink-0 text-faint">排序</span>
+          <span className="min-w-0 truncate font-medium">{col.label}</span>
+          <span className="shrink-0 text-primary">{s.dir === "asc" ? "↑" : "↓"}</span>
+        </button>
+        <button type="button" className="flex h-6 w-6 shrink-0 items-center justify-center text-faint transition-colors hover:bg-hover hover:text-fg"
+          aria-label={`取消按${col.label}排序`}
+          onClick={() => update({ sorts: view.sorts.filter((x) => x.key !== s.key) })}>
+          <X className="h-3 w-3" aria-hidden />
+        </button>
+      </span>;
     })}
-    <button type="button" className="btn-ghost h-7 px-2 text-[12px] text-muted" onClick={() => update({ conds: [], sorts: [] })}>重置</button>
+    <button type="button" className="btn-ghost h-6 px-2 text-[12px] text-muted"
+      onClick={(e) => togglePanel("filter", e)}>
+      <Plus className="h-3 w-3" aria-hidden />筛选
+    </button>
+    <button type="button" className="btn-ghost h-6 px-2 text-[12px] text-faint hover:text-fg" onClick={() => update({ conds: [], sorts: [] })}>重置</button>
   </div>;
 
   const fullscreen = props.fullscreenHref && <a href={props.fullscreenHref} className="btn-ghost h-7 shrink-0 px-2 text-[12px] text-muted" title="全屏打开">
@@ -1047,21 +1512,17 @@ export default function DataTable<R>(props: DataTableProps<R>) {
     </div>
     <div className="flex h-10 shrink-0 items-stretch gap-2 border-b border-line px-2">
       <div className="flex min-w-0 flex-1 items-stretch">{viewTabs}</div>
-      <div className="flex shrink-0 items-center gap-0.5">
-        {searchOpen || q ? searchInput("w-40", true)
-          : <button type="button" className="icon-btn h-8 w-8" aria-label={searchPlaceholder} title={searchPlaceholder} onClick={() => setSearchOpen(true)}><Search className="h-4 w-4" /></button>}
-        {tools(true)}
-      </div>
+      <div className="flex shrink-0 items-center gap-0.5">{tools(true)}</div>
     </div>
   </> : <>
-    <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2.5 md:min-h-12 md:flex-nowrap md:px-5 md:py-0", props.headerClassName)}>
-      {props.renderHeaderLeft(info)}
-      <span className="flex-1" />
-      {searchInput("order-last w-full md:order-none md:w-48")}
-      {tools(false)}
+    <header className={cx("app-drag flex h-12 shrink-0 items-center gap-2 border-b border-line px-4 md:px-5", props.headerClassName)}>
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">{props.renderHeaderLeft(info)}</div>
       {props.headerRight}
     </header>
-    <div className="flex h-10 shrink-0 items-stretch border-b border-line px-3 md:px-4">{viewTabs}</div>
+    <div className="flex h-10 shrink-0 items-stretch gap-2 border-b border-line px-3 md:px-4">
+      <div className="flex min-w-0 flex-1 items-stretch">{viewTabs}</div>
+      <div className="flex shrink-0 items-center gap-0.5">{tools(!wide)}</div>
+    </div>
   </>;
 
   // ---------------- 浮层
@@ -1100,17 +1561,19 @@ export default function DataTable<R>(props: DataTableProps<R>) {
 
   const headerMenu = panel?.kind === "header" && headerCol && (() => {
     const isPrimary = headerCol.key === primaryKey;
+    const curSort = view.sorts.find((s) => s.key === headerCol.key);
     const canEdit = canEditFields && !!headerCol.spec && !!props.onFieldEdit && (!isPrimary || props.canEditPrimaryField);
     const canDelete = canEditFields && !isPrimary && !!headerCol.spec && !!props.onFieldDelete && (props.canDeleteField?.(headerCol) ?? true);
     const canCreate = canEditFields && !!props.onFieldCreate;
     const close = () => setPanel(null);
     return <Floating anchor={panel.anchor} onClose={close} width={208} label={`${headerCol.label} 列操作`}>
       <div role="menu" aria-label={`${headerCol.label} 列操作`}>
-        <MenuItem icon={ArrowUp} onClick={() => { close(); sortBy(headerCol.key, "asc"); }}>升序</MenuItem>
-        <MenuItem icon={ArrowDown} onClick={() => { close(); sortBy(headerCol.key, "desc"); }}>降序</MenuItem>
+        <MenuItem icon={ArrowUp} active={curSort?.dir === "asc"} onClick={() => { close(); sortBy(headerCol.key, "asc"); }}>升序</MenuItem>
+        <MenuItem icon={ArrowDown} active={curSort?.dir === "desc"} onClick={() => { close(); sortBy(headerCol.key, "desc"); }}>降序</MenuItem>
+        {curSort && <MenuItem icon={X} onClick={() => { close(); update({ sorts: view.sorts.filter((s) => s.key !== headerCol.key) }); }}>取消排序</MenuItem>}
         <MenuItem icon={ListFilter} onClick={() => filterBy(headerCol, panel.anchor)}>筛选</MenuItem>
         {layout === "table" && GROUPABLE.has(headerCol.kind) && (view.group_by === headerCol.key
-          ? <MenuItem icon={Rows3} onClick={() => { close(); update({ group_by: null }); }}>取消分组</MenuItem>
+          ? <MenuItem icon={Rows3} active onClick={() => { close(); update({ group_by: null }); }}>取消分组</MenuItem>
           : <MenuItem icon={Rows3} onClick={() => { close(); update({ group_by: headerCol.key }); }}>按此分组</MenuItem>)}
         {!isPrimary && <MenuItem icon={EyeOff} onClick={() => { close(); update({ hidden: [...hidden, headerCol.key] }); }}>隐藏此列</MenuItem>}
         {(canEdit || canCreate) && <MenuSep />}
@@ -1151,14 +1614,28 @@ export default function DataTable<R>(props: DataTableProps<R>) {
         <button type="button" className="icon-btn h-8 w-8" aria-label="取消选择" title="取消选择" onClick={() => setSelected(new Set())}><X className="h-4 w-4" /></button>
       </div>}
 
-      {panel?.kind === "filter" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={460} label="筛选">
+      {panel?.kind === "filter" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={480} label="筛选">
         <FilterPanel cols={allOrdered} primaryKey={primaryKey} view={view} optionsOf={optionsOf} update={update} />
       </Floating>}
+      {panel?.kind === "cond" && editingCond && editingCondCol && (
+        <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={280} label={`编辑 ${editingCondCol.label} 筛选`}>
+          <SingleCondPopover
+            col={editingCondCol}
+            cond={editingCond}
+            options={optionsOf(editingCondCol)}
+            onUpdate={(patch) => update({ conds: view.conds.map((c) => (c.id === editingCond.id ? { ...c, ...patch } : c)) })}
+            onDelete={() => { setPanel(null); update({ conds: view.conds.filter((c) => c.id !== editingCond.id) }); }}
+          />
+        </Floating>
+      )}
       {panel?.kind === "sort" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={340} label="排序">
         <SortPanel cols={allOrdered} view={view} update={update} />
       </Floating>}
+      {panel?.kind === "group" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={216} label="分组">
+        <GroupPanel layout={layout} groupable={groupable} current={view.group_by} onPick={(k) => { setPanel(null); update({ group_by: k }); }} />
+      </Floating>}
       {panel?.kind === "columns" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={280} label="字段">
-        <ColumnsPanel cols={allOrdered} primaryKey={primaryKey} hidden={hidden} update={update}
+        <ColumnsPanel layout={layout} cols={allOrdered} primaryKey={primaryKey} hidden={hidden} cardFields={view.card_fields} groupBy={view.group_by} update={update}
           onCreate={canEditFields && props.onFieldCreate ? () => { setPanel(null); props.onFieldCreate?.(); } : undefined} />
       </Floating>}
       {panel?.kind === "newView" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={300} label="新建视图">

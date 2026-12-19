@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
-  Calendar, CalendarDays, Check, ChevronLeft, ChevronRight, ChevronsRight, CircleDot, Coins, Columns3, ExternalLink, FileText,
+  Calendar, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronsRight, ChevronUp, CircleDot, Coins, Columns3, Copy, ExternalLink, FileText,
   Hash, LayoutGrid, Link2, Mail, Percent, Phone, Plus, SquareCheck, Star, Table2, Tags, Trash2, Type, type LucideIcon,
 } from "lucide-react";
 import {
@@ -147,8 +147,25 @@ function ProgressValue({ n }: { n: number }) {
   );
 }
 
-function RatingValue({ n }: { n: number }) {
+function RatingValue({ n, onQuickChange }: { n: number; onQuickChange?: (next: unknown) => void }) {
   const r = Math.max(0, Math.min(5, Math.round(n)));
+  if (onQuickChange) {
+    return (
+      <span role="group" aria-label={`${r} / 5`} className="inline-flex items-center gap-0.5" onClick={stop}>
+        {[1, 2, 3, 4, 5].map((i) => (
+          <button
+            key={i}
+            type="button"
+            aria-label={`${i} 分`}
+            onClick={(e) => { e.stopPropagation(); onQuickChange(i === r ? null : i); }}
+            className="rounded p-0.5 transition-transform hover:scale-110"
+          >
+            <Star aria-hidden strokeWidth={1.75} className={cx("h-3.5 w-3.5", i <= r ? "fill-current text-fg/85" : "text-faint/40 hover:text-muted")} />
+          </button>
+        ))}
+      </span>
+    );
+  }
   return (
     <span role="img" aria-label={`${r} / 5`} className="inline-flex items-center gap-px">
       {[1, 2, 3, 4, 5].map((i) => (
@@ -158,17 +175,35 @@ function RatingValue({ n }: { n: number }) {
   );
 }
 
-export function RichCell({ spec, value, compact }: { spec: FieldSpec; value: unknown; compact?: boolean }): ReactNode {
-  if (isEmptyValue(value)) return null;
+export function RichCell({ spec, value, compact, onQuickChange }: { spec: FieldSpec; value: unknown; compact?: boolean; onQuickChange?: (next: unknown) => void }): ReactNode {
   const format = spec.format ?? "plain";
   if (spec.type === "bool" || typeof value === "boolean") {
+    if (isEmptyValue(value) && !onQuickChange) return null;
     const on = value === true || value === "true";
+    if (onQuickChange) {
+      return (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={on}
+          aria-label={spec.label}
+          onClick={(e) => { e.stopPropagation(); onQuickChange(!on); }}
+          className={cx("tick cursor-pointer transition-colors hover:border-primary", on && "tick-on")}
+        >
+          {on && <Check aria-hidden className="h-3 w-3" strokeWidth={3} />}
+        </button>
+      );
+    }
     return (
       <span role="img" aria-label={on ? "是" : "否"} className={cx("tick", on && "tick-on")}>
         {on && <Check aria-hidden className="h-3 w-3" strokeWidth={3} />}
       </span>
     );
   }
+  if ((spec.type === "int" || spec.type === "number") && format === "rating" && onQuickChange && isEmptyValue(value)) {
+    return <RatingValue n={0} onQuickChange={onQuickChange} />;
+  }
+  if (isEmptyValue(value)) return null;
   if (Array.isArray(value)) {
     return (
       <span className={cx("flex min-w-0 gap-1", compact ? "overflow-hidden" : "flex-wrap")}>
@@ -187,7 +222,7 @@ export function RichCell({ spec, value, compact }: { spec: FieldSpec; value: unk
     const n = numOf(value);
     if (n === null) return <span className="truncate">{String(value)}</span>;
     if (format === "progress") return <ProgressValue n={n} />;
-    if (format === "rating") return <RatingValue n={n} />;
+    if (format === "rating") return <RatingValue n={n} onQuickChange={onQuickChange} />;
     return <span className="truncate tabular-nums">{formatNumber(n, format, spec.unit)}</span>;
   }
   if (spec.type === "date") {
@@ -619,10 +654,14 @@ export function CalendarLayout<R>(p: LayoutProps<R>) {
 const KIND_ICON: Record<FieldKind, LucideIcon> = {
   string: Type, number: Hash, int: Hash, enum: CircleDot, multi: Tags, tags: Tags, date: Calendar, bool: SquareCheck,
 };
+const COL_KIND_ICON: Record<ColKind, LucideIcon> = {
+  text: Type, number: Hash, date: Calendar, enum: CircleDot, list: Tags, bool: SquareCheck,
+};
 const FORMAT_ICON: Partial<Record<FieldFormat, LucideIcon>> = {
   currency: Coins, percent: Percent, progress: Percent, rating: Star, url: Link2, phone: Phone, email: Mail,
 };
-const fieldIcon = (f: FieldSpec): LucideIcon => (f.format && FORMAT_ICON[f.format]) || KIND_ICON[fieldKind(f)];
+export const fieldIcon = (f: FieldSpec): LucideIcon => (f.format && FORMAT_ICON[f.format]) || KIND_ICON[fieldKind(f)];
+export const colIcon = (col: PluginCol): LucideIcon => (col.spec ? fieldIcon(col.spec) : COL_KIND_ICON[col.kind]);
 /** 选完即存的字段；文本、数字、日期在离开输入框时保存 */
 const INSTANT = new Set<FieldKind>(["enum", "bool", "multi", "tags"]);
 
@@ -762,7 +801,7 @@ function PeekBody({ body, canWrite, device, onSave }: { body: string; canWrite: 
   );
 }
 
-export function SidePeekDrawer({ tableTitle, fields, values, body, canWrite, device, onClose, onPatchField, onSaveBody, onDelete }: {
+export function SidePeekDrawer({ tableTitle, fields, values, body, canWrite, device, onClose, onPatchField, onSaveBody, onDelete, onDuplicate, onPrev, onNext, positionText }: {
   tableTitle: string;
   fields: FieldSpec[];
   values: Record<string, unknown>;
@@ -773,6 +812,10 @@ export function SidePeekDrawer({ tableTitle, fields, values, body, canWrite, dev
   onPatchField: (spec: FieldSpec, nextValue: unknown, originalValue: unknown) => Promise<void>;
   onSaveBody: (nextBody: string) => Promise<void>;
   onDelete?: () => void;
+  onDuplicate?: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  positionText?: string;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -814,7 +857,23 @@ export function SidePeekDrawer({ tableTitle, fields, values, body, canWrite, dev
           <button type="button" className="icon-btn" aria-label="关闭" title="关闭（Esc）" onClick={onClose}>
             <ChevronsRight aria-hidden className="h-4 w-4" />
           </button>
-          <span className="min-w-0 flex-1 truncate text-[13px] text-muted">{tableTitle}</span>
+          {(onPrev || onNext) && (
+            <div className="flex items-center gap-0.5 border-l border-line pl-1">
+              <button type="button" className="icon-btn h-7 w-7" aria-label="上一条" title="上一条" disabled={!onPrev} onClick={onPrev}>
+                <ChevronUp aria-hidden className="h-4 w-4" />
+              </button>
+              <button type="button" className="icon-btn h-7 w-7" aria-label="下一条" title="下一条" disabled={!onNext} onClick={onNext}>
+                <ChevronDown aria-hidden className="h-4 w-4" />
+              </button>
+              {positionText && <span className="px-1 text-2xs tabular-nums text-faint">{positionText}</span>}
+            </div>
+          )}
+          <span className="min-w-0 flex-1 truncate pl-1 text-[13px] text-muted">{tableTitle}</span>
+          {onDuplicate && canWrite && (
+            <button type="button" className="icon-btn" aria-label="复制记录" title="复制记录" onClick={onDuplicate}>
+              <Copy aria-hidden className="h-4 w-4" />
+            </button>
+          )}
           {onDelete && canWrite && (
             <button type="button" className="icon-btn hover:text-danger" aria-label="删除" title="删除" onClick={onDelete}>
               <Trash2 aria-hidden className="h-4 w-4" />

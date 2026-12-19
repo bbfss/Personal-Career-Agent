@@ -1,12 +1,12 @@
 // 知识库共享数据表视图：复用通用多维表格引擎，支持多视图插件（表格/看板/画廊/日历）、侧滑详情页与字段格式配置
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronLeft, Download, Network, Plus, Settings2, Table2, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { ChevronLeft, Code2, Download, MoreHorizontal, Network, Plus, Settings2, Table2, Trash2, Upload, X } from "lucide-react";
 import {
-  AI_ACCESS_LABEL, ApiError, errCode, errText, formatValue, isEmptyValue, isUnconfirmed,
+  AI_ACCESS_LABEL, ApiError, coerceCsvCell, errCode, errText, formatValue, isEmptyValue, isUnconfirmed, parseCsv, platform,
   type DeviceConn, type FieldAiAccess, type FieldFormat, type FieldSpec, type TableLayoutId, type TableView, type WikiCategory, type WikiTable, type WikiTableRow,
 } from "../core";
-import { cx, Empty, FieldInput, Modal, Select, SourceBadge, Switch, toast } from "../ui";
-import DataTable, { colKind, type DataCol, type DataTableViewHandle } from "../components/DataTable";
+import { cx, Empty, FieldInput, Modal, Select, SourceBadge, Spinner, Switch, toast } from "../ui";
+import DataTable, { colKind, Floating, MenuItem, MenuSep, type DataCol, type DataTableViewHandle } from "../components/DataTable";
 import { FIELD_FORMAT_OPTIONS, LAYOUT_BY_ID, LAYOUT_PLUGINS, SidePeekDrawer } from "../components/TablePlugins";
 import { Field } from "./Inbox";
 
@@ -49,8 +49,11 @@ export function WikiTablePane({
   const [peekRowId, setPeekRowId] = useState<string | null>(null);
   const [fieldDialog, setFieldDialog] = useState<TableFieldDialog | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [removingTable, setRemovingTable] = useState(false);
   const [removingRow, setRemovingRow] = useState<WikiTableRow | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const viewActionsRef = useRef<DataTableViewHandle | null>(null);
   const exportRef = useRef<(() => void) | null>(null);
 
@@ -208,7 +211,57 @@ export function WikiTablePane({
     }
   };
 
-  const peekRow = peekRowId && table ? table.rows.find((r) => r.id === peekRowId) ?? null : null;
+  const onInlineAdd = useCallback(async (title: string, prefill?: Record<string, unknown>) => {
+    if (!table || !primaryKey) return;
+    const defaults = Object.fromEntries(
+      fields.filter((f) => f.default !== undefined && f.default !== null).map((f) => [f.name, f.default]),
+    );
+    const values: Record<string, unknown> = { ...defaults, ...(prefill ?? {}), [primaryKey]: title };
+    // 若还有其他必填字段缺值，自动带着已填标题转入表单弹窗，避免直接报错打断
+    const missingRequired = fields.some((f) => f.required && f.editable !== false && isEmptyValue(values[f.name]));
+    if (missingRequired) {
+      setAddingRow(values);
+      return;
+    }
+    const res = await conn.client.createWikiTableRow(table.id, { values });
+    setTable((cur) => cur ? { ...cur, revision: res.revision, rows: [...cur.rows, res.row] } : cur);
+    onChanged();
+  }, [conn, table, fields, primaryKey, onChanged]);
+
+  const onDuplicateRow = useCallback(async (row: WikiTableRow, openAfter = false) => {
+    if (!table) return;
+    const values: Record<string, unknown> = { ...(row.values ?? {}) };
+    if (primaryKey && typeof values[primaryKey] === "string" && values[primaryKey]) {
+      values[primaryKey] = `${values[primaryKey]}（副本）`;
+    }
+    try {
+      const res = await conn.client.createWikiTableRow(table.id, {
+        values,
+        ...(row.body?.trim() ? { body: row.body } : {}),
+      });
+      setTable((cur) => cur ? { ...cur, revision: res.revision, rows: [...cur.rows, res.row] } : cur);
+      if (openAfter) setPeekRowId(res.row.id);
+      onChanged();
+      toast("已复制记录", "ok");
+    } catch (e) {
+      toast(`复制失败：${errText(e)}`, "error");
+    }
+  }, [conn, table, primaryKey, onChanged]);
+
+  const copyEmbedBlock = useCallback(() => {
+    if (!table) return;
+    const activeView = viewActionsRef.current?.activeViewId?.();
+    const spec: Record<string, string> = { source: `wiki_table:${table.id}` };
+    if (activeView && activeView !== "default") spec.view = activeView;
+    const snippet = ["```table-view", JSON.stringify(spec, null, 2), "```"].join("\n");
+    platform().clipboard.writeText(snippet).then(
+      () => toast("已复制嵌入代码，粘贴到任意知识库文档即可显示实时视图", "ok"),
+      () => toast("复制失败", "error"),
+    );
+  }, [table]);
+
+  const peekIndex = peekRowId && table ? table.rows.findIndex((r) => r.id === peekRowId) : -1;
+  const peekRow = peekIndex >= 0 && table ? table.rows[peekIndex] : null;
 
   if (gone) {
     return (
@@ -244,6 +297,8 @@ export function WikiTablePane({
         getRowBody={(r) => r.body ?? ""}
         onOpenPeek={(row) => setPeekRowId(row.id)}
         onQuickAdd={canWrite ? (prefill) => setAddingRow(prefill ?? {}) : undefined}
+        onInlineAdd={canWrite ? onInlineAdd : undefined}
+        onRowDuplicate={canWrite ? (row) => onDuplicateRow(row) : undefined}
         renderHeaderLeft={({ countText }) => (
           <nav aria-label="位置" className="flex min-w-0 items-center gap-1.5">
             {onBack && (
@@ -261,22 +316,25 @@ export function WikiTablePane({
         )}
         headerRight={<>
           <SourceBadge conn={conn} className="hidden max-w-[18%] shrink-0 lg:inline-flex" />
-          {table && (
-            <button type="button" className="icon-btn shrink-0" aria-label="导出 CSV" title="导出 CSV" onClick={() => exportRef.current?.()}>
-              <Download className="h-4 w-4" aria-hidden />
-            </button>
-          )}
-          {table && canWrite && <>
+          {table && canWrite && (
             <button type="button" className="btn-primary h-8 shrink-0" onClick={() => setAddingRow({})}>
               <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
             </button>
-            <button type="button" className="icon-btn shrink-0" aria-label="表格设置" title="表格设置" onClick={() => setSettingsOpen(true)}>
-              <Settings2 className="h-4 w-4" aria-hidden />
+          )}
+          {table && (
+            <button
+              ref={moreBtnRef}
+              type="button"
+              className="icon-btn shrink-0"
+              aria-label="更多表格操作"
+              title="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              onClick={() => setMoreOpen((v) => !v)}
+            >
+              <MoreHorizontal className="h-4 w-4" aria-hidden />
             </button>
-            <button type="button" className="icon-btn shrink-0" aria-label="删除数据表" title="删除数据表" onClick={() => setRemovingTable(true)}>
-              <Trash2 className="h-4 w-4" aria-hidden />
-            </button>
-          </>}
+          )}
         </>}
         alerts={err ? (
           <p role="alert" className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-2xs text-danger md:px-5">
@@ -350,6 +408,41 @@ export function WikiTablePane({
             }
           }}
           onDelete={canWrite ? () => setRemovingRow(peekRow) : undefined}
+          onDuplicate={canWrite ? () => void onDuplicateRow(peekRow, true) : undefined}
+          onPrev={peekIndex > 0 ? () => setPeekRowId(table.rows[peekIndex - 1].id) : undefined}
+          onNext={peekIndex >= 0 && peekIndex < table.rows.length - 1 ? () => setPeekRowId(table.rows[peekIndex + 1].id) : undefined}
+          positionText={table.rows.length > 1 ? `${peekIndex + 1} / ${table.rows.length}` : undefined}
+        />
+      )}
+
+      {moreOpen && table && (
+        <Floating anchor={moreBtnRef.current} onClose={() => setMoreOpen(false)} width={204} label="更多表格操作">
+          <div role="menu" className="space-y-0.5">
+            {canWrite && (
+              <MenuItem icon={Upload} onClick={() => { setMoreOpen(false); setImporting(true); }}>导入 CSV / 表格</MenuItem>
+            )}
+            <MenuItem icon={Download} onClick={() => { setMoreOpen(false); exportRef.current?.(); }}>导出 CSV</MenuItem>
+            <MenuItem icon={Code2} onClick={() => { setMoreOpen(false); copyEmbedBlock(); }}>复制文档嵌入代码</MenuItem>
+            {canWrite && <>
+              <MenuSep />
+              <MenuItem icon={Settings2} onClick={() => { setMoreOpen(false); setSettingsOpen(true); }}>表格设置</MenuItem>
+              <MenuItem icon={Trash2} danger onClick={() => { setMoreOpen(false); setRemovingTable(true); }}>删除数据表</MenuItem>
+            </>}
+          </div>
+        </Floating>
+      )}
+
+      {importing && table && (
+        <ImportCsvModal
+          conn={conn}
+          table={table}
+          fields={fields}
+          onClose={() => setImporting(false)}
+          onImported={(added, rev) => {
+            setTable((cur) => cur ? { ...cur, revision: rev, rows: [...cur.rows, ...added] } : cur);
+            setImporting(false);
+            onChanged();
+          }}
         />
       )}
 
@@ -972,6 +1065,150 @@ export function NewTableModal({
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
           <button type="submit" className="btn-primary" disabled={busy}>创建</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ImportCsvModal({ conn, table, fields, onClose, onImported }: {
+  conn: DeviceConn; table: WikiTable; fields: FieldSpec[];
+  onClose: () => void; onImported: (rows: WikiTableRow[], rev: string) => void;
+}) {
+  const editableFields = useMemo(() => fields.filter((f) => f.editable !== false), [fields]);
+  const [rawText, setRawText] = useState("");
+  const [mapping, setMapping] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [err, setErr] = useState("");
+
+  const parsed = useMemo(() => parseCsv(rawText), [rawText]);
+  const headers = parsed[0] ?? [];
+  const dataRows = useMemo(() => parsed.slice(1), [parsed]);
+
+  const autoMap = useCallback((cols: string[]) => {
+    const used = new Set<string>();
+    return cols.map((h) => {
+      const clean = h.trim().toLowerCase();
+      const hit = editableFields.find((f) => !used.has(f.name) && (f.label.trim().toLowerCase() === clean || f.name.toLowerCase() === clean));
+      if (hit) { used.add(hit.name); return hit.name; }
+      return "";
+    });
+  }, [editableFields]);
+
+  useEffect(() => {
+    setMapping(autoMap(headers));
+  }, [headers.join("\u0000"), autoMap]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const onFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setRawText(typeof reader.result === "string" ? reader.result : "");
+      setErr("");
+    };
+    reader.readAsText(file, "utf-8");
+  };
+
+  const mappedCount = mapping.filter(Boolean).length;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!dataRows.length) { setErr("请先上传 CSV 文件或粘贴表格内容（首行为表头）"); return; }
+    if (!mappedCount) { setErr("请至少将一列映射到表格字段"); return; }
+    const specByName = new Map(editableFields.map((f) => [f.name, f]));
+    setBusy(true);
+    setErr("");
+    setProgress({ done: 0, total: dataRows.length });
+    const created: WikiTableRow[] = [];
+    let latestRev = table.revision;
+    let failed = 0;
+    for (let i = 0; i < dataRows.length; i++) {
+      const row = dataRows[i];
+      const values: Record<string, unknown> = {};
+      mapping.forEach((fieldName, colIdx) => {
+        if (!fieldName) return;
+        const spec = specByName.get(fieldName);
+        if (!spec) return;
+        const v = coerceCsvCell(spec, row[colIdx] ?? "");
+        if (v !== undefined) values[fieldName] = v;
+      });
+      if (!Object.keys(values).length) {
+        setProgress({ done: i + 1, total: dataRows.length });
+        continue;
+      }
+      try {
+        const res = await conn.client.createWikiTableRow(table.id, { values });
+        created.push(res.row);
+        latestRev = res.revision;
+      } catch {
+        failed++;
+      }
+      setProgress({ done: i + 1, total: dataRows.length });
+    }
+    setBusy(false);
+    if (created.length) {
+      toast(failed ? `已导入 ${created.length} 条，${failed} 条跳过` : `已导入 ${created.length} 条记录`, "ok");
+      onImported(created, latestRev);
+    } else {
+      setErr(failed ? `${failed} 条记录均未通过字段校验，请检查必填项或选项值` : "未识别到可导入的数据行");
+    }
+  };
+
+  return (
+    <Modal open onClose={() => !busy && onClose()} title={`导入数据 · ${table.title}`} width={580}>
+      <form className="space-y-3" onSubmit={submit}>
+        {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] text-muted">上传 CSV 文件，或直接从表格软件复制粘贴（首行为列名）</span>
+          <label className="btn-outline h-7 shrink-0 cursor-pointer px-2.5 text-[12px]">
+            <Upload className="h-3.5 w-3.5" aria-hidden />选择文件
+            <input type="file" accept=".csv,.tsv,.txt" className="hidden" disabled={busy} onChange={onFile} />
+          </label>
+        </div>
+        <textarea
+          className="input min-h-[108px] py-2 font-mono text-[12px] leading-5"
+          placeholder={"客户 / 项目,状态,合同金额\n示例项目,交付中,185000"}
+          value={rawText}
+          disabled={busy}
+          onChange={(e) => { setRawText(e.target.value); setErr(""); }}
+        />
+        {headers.length > 0 && (
+          <div className="space-y-2 rounded-lg border border-line p-3">
+            <div className="flex items-center justify-between text-[12px]">
+              <span className="font-medium text-fg">列映射</span>
+              <span className="tabular-nums text-faint">共 {dataRows.length} 行 · 已匹配 {mappedCount} / {headers.length} 列</span>
+            </div>
+            <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+              {headers.map((h, i) => (
+                <div key={`${i}:${h}`} className="flex items-center gap-1.5 text-[12px]">
+                  <span className="w-24 shrink-0 truncate text-muted" title={h}>{h || `第 ${i + 1} 列`}</span>
+                  <span className="text-faint">→</span>
+                  <div className="min-w-0 flex-1">
+                    <Select
+                      aria-label={`映射 ${h}`}
+                      className="h-7 text-[12px]"
+                      disabled={busy}
+                      value={mapping[i] ?? ""}
+                      onChange={(v) => setMapping((cur) => cur.map((x, idx) => (idx === i ? v : x)))}
+                      options={[
+                        { value: "", label: "忽略此列", muted: true },
+                        ...editableFields.map((f) => ({ value: f.name, label: f.label })),
+                      ]}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="flex items-center justify-end gap-2 pt-1">
+          {progress && busy && <span className="mr-auto text-[12px] tabular-nums text-muted">导入中 {progress.done} / {progress.total}…</span>}
+          <button type="button" className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="btn-primary" disabled={busy || !dataRows.length || !mappedCount}>
+            {busy && <Spinner className="h-3.5 w-3.5" />}导入 {dataRows.length > 0 ? `${dataRows.length} 条` : ""}
+          </button>
         </div>
       </form>
     </Modal>
