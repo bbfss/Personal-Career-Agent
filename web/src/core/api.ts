@@ -181,6 +181,49 @@ export interface SshTunnelInfo {
 }
 export interface PairingCode { code: string; scopes: string[]; expires_at: number }
 export interface AuthSession { id: string; client_label: string; scopes: string[]; created_at: number; last_used_at: number }
+export interface DeviceAccessCodeInfo {
+  enabled: boolean;
+  device_code: string;
+  password: string;
+  scopes: DeviceScope[];
+  allow_persistent: boolean;
+  session_ttl: number;
+  updated_at: number;
+  device_id: string;
+  name: string;
+  endpoints: NetworkEndpoint[];
+  listening: boolean;
+}
+export interface AccessCodePatch {
+  enabled?: boolean;
+  refresh_password?: boolean;
+  scopes?: DeviceScope[];
+  allow_persistent?: boolean;
+}
+export interface DiscoveredPeer {
+  device_id: string;
+  name: string;
+  platform: string;
+  kind: "lan" | "tailscale";
+  url: string;
+  host: string;
+  latency_ms: number;
+  routes: { kind: "lan" | "tailscale" | "direct"; url: string }[];
+  device_code?: string | null;
+}
+export interface DiscoveryResult {
+  peers: DiscoveredPeer[];
+  tailscale_running: boolean;
+  lan_scanned: boolean;
+}
+export interface ResolvedDeviceCode {
+  device_id: string;
+  name: string;
+  platform: string;
+  route_hints: { kind: "lan" | "tailscale" | "direct"; url: string }[];
+  online: boolean;
+  same_account: boolean;
+}
 
 export const errText = (e: unknown) =>
   isUnconfirmed(e) ? "连接中断，结果待确认，请核对后再操作" : e instanceof Error ? e.message : String(e);
@@ -285,6 +328,11 @@ export function createApiClient(options: ClientOptions) {
     network: () => req<NetworkAccess>("GET", "/api/env/network"),
     setNetwork: (patch: boolean | NetworkUpdate) =>
       req<NetworkAccess>("PUT", "/api/env/network", typeof patch === "boolean" ? { lan: patch } : patch),
+    accessCode: () => req<DeviceAccessCodeInfo>("GET", "/api/env/access-code"),
+    updateAccessCode: (patch: AccessCodePatch) => req<DeviceAccessCodeInfo>("POST", "/api/env/access-code", patch),
+    discoverNearby: () => req<DiscoveryResult>("GET", "/api/env/discover"),
+    resolveDeviceCode: (deviceCode: string, password: string) =>
+      req<ResolvedDeviceCode>("POST", "/api/account/device-code/resolve", { device_code: deviceCode, password }),
     sshTunnels: () => req<{ tunnels: SshTunnelInfo[] }>("GET", "/api/ssh-tunnels"),
     createSshTunnel: (body: { target: string; remote_port?: number; local_port?: number; ssh_port?: number; identity_file?: string; label?: string }) =>
       req<SshTunnelInfo>("POST", "/api/ssh-tunnels", body),

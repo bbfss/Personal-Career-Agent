@@ -705,4 +705,175 @@ export function directory(app: App) {
     }
     return c.json({ ok: true, delivery: pushed ? 'pushed' : 'queued' })
   })
+
+  const DEVICE_CODE_RE = /^[1-9]\d{8}$/
+  const HEX64_RE = /^[0-9a-f]{64}$/i
+  const timingSafeEqualHex = (a: string, b: string) => {
+    const aa = a.toLowerCase()
+    const bb = b.toLowerCase()
+    if (aa.length !== bb.length) return false
+    let diff = 0
+    for (let i = 0; i < aa.length; i++) diff |= aa.charCodeAt(i) ^ bb.charCodeAt(i)
+    return diff === 0
+  }
+
+  // Host 设备同步 9 位设备码 + 密码哈希（绝不上传明文密码）与最新 route_hints
+  app.put('/api/cp/device-code', async (c) => {
+    const { account_id } = await session(c)
+    const b = await c.req.json()
+    const deviceId = required(b.device_id)
+    const deviceCode = String(b.device_code ?? '').replace(/[\s-]+/g, '')
+    const passwordHash = String(b.password_hash ?? '').trim().toLowerCase()
+    if (!DEVICE_CODE_RE.test(deviceCode)) fail('INVALID_DEVICE_CODE', 400)
+    if (!HEX64_RE.test(passwordHash)) fail('INVALID_PASSWORD_HASH', 400)
+    const enabled = b.enabled !== false
+    const name = sanitizeEndpointName(b.name) || '未命名设备'
+    const platform = typeof b.platform === 'string' && b.platform.trim() ? b.platform.trim().slice(0, 32) : 'unknown'
+    const routeHints = sanitizeRouteHints(b.route_hints)
+    const now = c.get('now')
+    const db = c.get('db')
+
+    const [owner] = await db.rows<{ account_id: string; device_id: string; password_hash: string }>(
+      'SELECT account_id, device_id, password_hash FROM device_access_codes WHERE device_code=?',
+      deviceCode,
+    )
+    if (owner && (owner.account_id !== account_id || owner.device_id !== deviceId)) {
+      fail('DEVICE_CODE_CONFLICT', 409)
+    }
+
+    const [prev] = await db.rows<{ device_code: string; password_hash: string }>(
+      'SELECT device_code, password_hash FROM device_access_codes WHERE account_id=? AND device_id=?',
+      account_id,
+      deviceId,
+    )
+    if (prev && prev.device_code !== deviceCode) {
+      await db.run('DELETE FROM device_access_codes WHERE account_id=? AND device_id=?', account_id, deviceId)
+    }
+
+    const passwordChanged = !prev || prev.password_hash !== passwordHash
+    if (prev && prev.device_code === deviceCode) {
+      await db.run(
+        passwordChanged
+          ? 'UPDATE device_access_codes SET name=?, platform=?, password_hash=?, enabled=?, route_hints_json=?, failed_attempts=0, locked_until=0, updated_at=? WHERE device_code=?'
+          : 'UPDATE device_access_codes SET name=?, platform=?, enabled=?, route_hints_json=?, updated_at=? WHERE device_code=?',
+        ...(passwordChanged
+          ? [name, platform, passwordHash, enabled ? 1 : 0, JSON.stringify(routeHints), now, deviceCode]
+          : [name, platform, enabled ? 1 : 0, JSON.stringify(routeHints), now, deviceCode]),
+      )
+    } else {
+      await db.run(
+        'INSERT INTO device_access_codes(device_code, account_id, device_id, name, platform, password_hash, enabled, route_hints_json, failed_attempts, locked_until, updated_at) VALUES (?,?,?,?,?,?,?,?,0,0,?)',
+        deviceCode,
+        account_id,
+        deviceId,
+        name,
+        platform,
+        passwordHash,
+        enabled ? 1 : 0,
+        JSON.stringify(routeHints),
+        now,
+      )
+    }
+    return c.json({ ok: true, device_code: deviceCode, enabled })
+  })
+
+  // 客户端提交「9 位设备码 + 6 位访问密码」换取目标设备路由（LAN / Tailscale / Direct）与在线状态
+  app.post('/api/cp/device-code/resolve', async (c) => {
+    const b = await c.req.json()
+    const deviceCode = String(b.device_code ?? '').replace(/[\s-]+/g, '')
+    const password = String(b.password ?? '').replace(/[\s-]+/g, '').toUpperCase()
+    if (!DEVICE_CODE_RE.test(deviceCode) || password.length < 4 || password.length > 32) {
+      return c.json({ error: 'INVALID_ACCESS_CODE', message: '设备码或访问密码不正确' }, 401)
+    }
+    const db = c.get('db')
+    const now = c.get('now')
+    const [row] = await db.rows<{
+      device_code: string
+      account_id: string
+      device_id: string
+      name: string
+      platform: string
+      password_hash: string
+      enabled: number
+      route_hints_json: string
+      failed_attempts: number
+      locked_until: number
+    }>(
+      'SELECT device_code, account_id, device_id, name, platform, password_hash, enabled, route_hints_json, failed_attempts, locked_until FROM device_access_codes WHERE device_code=?',
+      deviceCode,
+    )
+    if (!row || !row.enabled) {
+      return c.json({ error: 'INVALID_ACCESS_CODE', message: '设备码或访问密码不正确' }, 401)
+    }
+    if (row.locked_until > now) {
+      return c.json(
+        {
+          error: 'TOO_MANY_ATTEMPTS',
+          message: '密码尝试次数过多，请 5 分钟后再试',
+          retry_after: row.locked_until - now,
+        },
+        429,
+      )
+    }
+    const candidateHash = hex(await digest(utf8(`pca-dc-v1:${deviceCode}:${password}`)))
+    if (!timingSafeEqualHex(candidateHash, row.password_hash)) {
+      const nextAttempts = (row.failed_attempts || 0) + 1
+      const nextLock = nextAttempts >= 5 ? now + 300 : 0
+      await db.run(
+        'UPDATE device_access_codes SET failed_attempts=?, locked_until=? WHERE device_code=?',
+        nextAttempts,
+        nextLock,
+        deviceCode,
+      )
+      if (nextLock > 0) {
+        return c.json({ error: 'TOO_MANY_ATTEMPTS', message: '密码尝试次数过多，请 5 分钟后再试', retry_after: 300 }, 429)
+      }
+      return c.json({ error: 'INVALID_ACCESS_CODE', message: '设备码或访问密码不正确' }, 401)
+    }
+
+    if (row.failed_attempts > 0 || row.locked_until > 0) {
+      await db.run('UPDATE device_access_codes SET failed_attempts=0, locked_until=0 WHERE device_code=?', deviceCode)
+    }
+
+    let callerAccountId: string | null = null
+    try {
+      const caller = await session(c)
+      callerAccountId = caller.account_id
+    } catch {
+      callerAccountId = null
+    }
+
+    let mergedHints = sanitizeRouteHints(JSON.parse(row.route_hints_json || '[]'))
+    const [dev] = await db.rows<{ endpoint_fp: string; route_hints_json: string; name: string }>(
+      'SELECT endpoint_fp, route_hints_json, name FROM devices WHERE account_id=? AND device_id=?',
+      row.account_id,
+      row.device_id,
+    )
+    if (dev?.route_hints_json) {
+      try {
+        const liveHints = sanitizeRouteHints(JSON.parse(dev.route_hints_json))
+        const seen = new Set(liveHints.map((h) => `${h.kind}:${h.url}`))
+        mergedHints = [...liveHints, ...mergedHints.filter((h) => !seen.has(`${h.kind}:${h.url}`))]
+      } catch {}
+    }
+
+    let online = false
+    if (dev?.endpoint_fp) {
+      try {
+        const onlineSet = await c.get('deps').onlineEndpoints?.(row.account_id, c.env)
+        if (onlineSet) online = onlineSet.has(dev.endpoint_fp)
+      } catch {
+        online = false
+      }
+    }
+
+    return c.json({
+      device_id: row.device_id,
+      name: cleanDisplay(dev?.name) || row.name,
+      platform: row.platform,
+      route_hints: mergedHints,
+      online,
+      same_account: callerAccountId !== null && callerAccountId === row.account_id,
+    })
+  })
 }

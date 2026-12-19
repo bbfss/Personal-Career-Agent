@@ -843,6 +843,41 @@ class Connector:
         except RuntimeError:
             pass
 
+    def schedule_access_code_sync(self):
+        if self.remote_only or not self.cloud.get("access_token") or not self.cloud.get("account_id"):
+            return
+        try:
+            self.loop.call_soon_threadsafe(lambda: self.background(self.sync_access_code()))
+        except RuntimeError:
+            pass
+
+    async def sync_access_code(self, hints: list[dict] | None = None):
+        if self.remote_only or not self.cloud.get("access_token") or not self.cloud.get("account_id"):
+            return
+        if hints is None:
+            host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+            listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+            port = int(os.environ.get("PORT", "8787"))
+            hints = build_network_state(self.access.path.parent, port, listening=listening)["route_hints"]
+        info = self.access.access_code_info()
+        try:
+            await self.api(
+                "PUT",
+                "/api/cp/device-code",
+                dict(
+                    device_id=self.access.device_id,
+                    device_code=info["device_code"],
+                    password_hash=info["password_hash"],
+                    enabled=bool(info["enabled"]),
+                    name=self.access.name,
+                    platform=self.subject["platform"],
+                    route_hints=hints,
+                ),
+            )
+        except Exception:
+            # 云端未升级或离线时不阻塞主注册流程
+            pass
+
     async def register(self):
         ts = int(time.time())
         msg = f"{self.cloud['account_id']}:{self.access.device_id}:{ts}".encode()
@@ -865,6 +900,8 @@ class Connector:
             ),
         )
         self._last_register_at = time.monotonic()
+        if not self.remote_only:
+            await self.sync_access_code(hints)
 
     async def pending_requests(self):
         self.requests = (await self.api("GET", REQUESTS))["requests"]
@@ -2101,6 +2138,31 @@ async def delete_ssh_tunnel(request: Request, tunnel_id: str):
     c = local_connector(request)
     if not await c.ssh_tunnels.stop(tunnel_id):
         raise HTTPException(404, "SSH 隧道不存在")
+
+
+@router.post("/api/account/device-code/resolve")
+async def resolve_device_code(request: Request, body: dict):
+    """通过云端控制面按「9 位设备码 + 6 位访问密码」解析目标设备的路由信息（未登录云账号亦可走本机直发解析）。"""
+    c = local_connector(request)
+    payload = {
+        "device_code": str(body.get("device_code") or ""),
+        "password": str(body.get("password") or ""),
+    }
+    if c.cloud.get("access_token"):
+        return await c.api("POST", "/api/cp/device-code/resolve", payload)
+    base = (c.cloud.get("control_url") or os.environ.get("PCA_CONTROL_URL") or DEFAULT_CP).rstrip("/")
+    try:
+        resp = await c.http.post(f"{base}/api/cp/device-code/resolve", json=payload, timeout=10.0)
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"无法连接云端目录服务：{exc}") from exc
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"error": resp.text or "云端目录返回异常"}
+    if resp.status_code >= 400:
+        detail = data.get("message") or data.get("error") or f"HTTP {resp.status_code}"
+        raise HTTPException(resp.status_code, detail)
+    return data
 
 
 async def pending_row(c, rid):

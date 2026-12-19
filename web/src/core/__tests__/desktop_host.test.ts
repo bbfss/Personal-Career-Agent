@@ -370,3 +370,21 @@ describe("desktop workspace path migration platform wiring", () => {
     expect(await platform().openWorkspaceFolder!()).toEqual({ ok: true });
   });
 });
+
+describe("UU-remote style device code formatting and smart clipboard paste", () => {
+  it("formats 9-digit device codes, 6-char passwords, and parses combined clipboard text", async () => {
+    const { formatDeviceCode, formatAccessPassword, parseDeviceCodePaste } = await import("../devices");
+    expect(formatDeviceCode("482910356")).toBe("482 910 356");
+    expect(formatDeviceCode("482-910-356999")).toBe("482 910 356");
+    expect(formatAccessPassword("k7m49p")).toBe("K7M 49P");
+    expect(parseDeviceCodePaste("设备码：482 910 356\n访问密码：k7m 49p")).toEqual({
+      deviceCode: "482910356",
+      password: "K7M49P",
+    });
+    expect(parseDeviceCodePaste("482910356 K7M49P")).toEqual({
+      deviceCode: "482910356",
+      password: "K7M49P",
+    });
+    expect(parseDeviceCodePaste("not a code")).toBeNull();
+  });
+});

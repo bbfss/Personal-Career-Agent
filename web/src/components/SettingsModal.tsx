@@ -406,6 +406,15 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     hintTerms: ["多端连接地图与路由"],
   },
   {
+    id: "device-access-code",
+    title: "本机设备码与访问密码",
+    section: "environments",
+    page: "environments",
+    targetId: "setting-device-access-code",
+    keywords: ["设备码", "访问密码", "UU远程", "附近设备", "自动发现", "临时密码", "device code", "nearby", "discovery", "shebeima", "mima"],
+    hintTerms: ["9 位设备码 · 6 位临时密码"],
+  },
+  {
     id: "login-methods",
     title: "登录方式",
     section: "environments",
