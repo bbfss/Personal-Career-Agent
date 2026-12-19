@@ -406,6 +406,20 @@ const UPDATES: Update[] = [
 
 const PREVIEWS: Preview[] = [
   {
+    id: "oauth-wechat-qq", tag: "登录", stage: "第三方应用", title: "微信与 QQ 第三方快捷登录上线", status: "计划中",
+    points: [
+      "云端 OAuth 回调与账号绑定协议已就绪，待完成微信开放平台与 QQ 互联网站应用审核并在 Cloudflare Worker 写入对应密钥后正式启用",
+      "启用后登录页与「设置 › 环境与账号 › 登录方式」自动亮出微信、QQ 登录与绑定入口，无需改动前端代码",
+    ],
+  },
+  {
+    id: "push-login-os-notify", tag: "推送", stage: "跨设备登录", title: "托盘原生系统通知与离线推送唤醒", status: "计划中",
+    points: [
+      "当前已支持工作台右上角悬浮卡片、标签页标题提醒与浏览器后台通知，后续补齐 Electron 最小化到托盘时的主进程原生系统通知",
+      "探索在已登录设备未打开工作台页面时通过离线推送唤醒审批卡片，进一步缩短跨设备确认等待时间",
+    ],
+  },
+  {
     id: "desktop-auto-update", tag: "桌面端", stage: "发布与更新", title: "桌面端应用内一键自动更新", status: "计划中",
     points: [
       "仓库公开或接入公开下载源（如 Cloudflare R2）后，更新弹窗的桌面端从「跳转下载」升级为「应用内一键更新」",
