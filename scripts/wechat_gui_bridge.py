@@ -602,6 +602,10 @@ def ensure_profile_dependencies(
         if dry_run:
             notes.append(f"PLAN: 需要安装依赖：{' '.join(missing_pip)}")
             return False, notes, prof
+        if os.environ.get("PCA_BUNDLED_RUNTIME") == "1":
+            # 桌面安装包内的 Python 已被签名封存，往它的 site-packages 安装会破坏签名；缺依赖应修打包
+            notes.append(f"FAIL: 内置运行时缺少依赖 {' '.join(missing_pip)}，请安装包含这些依赖的新版本桌面端")
+            return False, notes, prof
         notes.append(f"正在为 {prof['engine_label']} 安装所需依赖：{' '.join(missing_pip)} …")
         mirrors = [
             [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", *missing_pip],
