@@ -428,6 +428,16 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);
   right: 12px;
 }
+.corner-activity {
+  position: fixed;
+  z-index: 44;
+  top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);
+  right: 12px;
+  pointer-events: none;
+}
+.corner-activity > * {
+  pointer-events: auto;
+}
 @keyframes corner-pop-in { from { opacity: 0; transform: translateY(-6px) scale(.98); } }
 @keyframes corner-pop-out { to { opacity: 0; transform: translateY(-6px) scale(.98); } }
 .corner-pop-in { animation: corner-pop-in .18s cubic-bezier(.2, .8, .2, 1); }

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -100,6 +101,23 @@ CREATE TABLE IF NOT EXISTS wiki_changes (
   created_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_changes_created ON wiki_changes(created_at DESC);
+CREATE TABLE IF NOT EXISTS wiki_ops (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  op_id         TEXT NOT NULL UNIQUE,
+  origin_device TEXT NOT NULL,
+  origin_name   TEXT NOT NULL DEFAULT '',
+  origin_seq    INTEGER NOT NULL,
+  action        TEXT NOT NULL CHECK(action IN ('create','update','delete')),
+  path          TEXT NOT NULL,
+  title         TEXT NOT NULL DEFAULT '',
+  content       TEXT,
+  content_sha   TEXT NOT NULL DEFAULT '',
+  parent_op_id  TEXT NOT NULL DEFAULT '',
+  created_at    REAL NOT NULL,
+  UNIQUE(origin_device, origin_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_ops_path ON wiki_ops(path, id DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_ops_created ON wiki_ops(created_at ASC, id ASC);
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
@@ -1345,6 +1363,115 @@ class Store:
             }
             for r in rows
         ]
+
+    @staticmethod
+    def _row_wiki_op(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "op_id": r["op_id"],
+            "origin_device": r["origin_device"],
+            "origin_name": r["origin_name"],
+            "origin_seq": r["origin_seq"],
+            "action": r["action"],
+            "path": r["path"],
+            "title": r["title"],
+            "content": r["content"],
+            "content_sha": r["content_sha"],
+            "parent_op_id": r["parent_op_id"],
+            "created_at": r["created_at"],
+        }
+
+    def has_wiki_op(self, op_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT 1 FROM wiki_ops WHERE op_id=?", (str(op_id),)).fetchone()
+        return row is not None
+
+    def latest_wiki_op_for_path(self, path: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM wiki_ops WHERE path=? ORDER BY id DESC LIMIT 1",
+                (str(path),),
+            ).fetchone()
+        return self._row_wiki_op(row) if row else None
+
+    def record_wiki_op(
+        self,
+        *,
+        origin_device: str,
+        origin_name: str,
+        action: str,
+        path: str,
+        title: str = "",
+        content: str | None = None,
+        content_sha: str = "",
+        parent_op_id: str = "",
+        op_id: str | None = None,
+        origin_seq: int | None = None,
+        created_at: float | None = None,
+    ) -> dict[str, Any] | None:
+        """幂等写入去中心化 Wiki 操作账本；若 op_id 已存在返回 None。"""
+        if action not in ("create", "update", "delete"):
+            raise ValueError(f"非法 Wiki 操作类型：{action}")
+        dev = str(origin_device or "local").strip() or "local"
+        name = str(origin_name or "本机").strip()[:80] or "本机"
+        rel = str(path or "").strip()
+        ts = float(created_at) if created_at is not None else time.time()
+        csha = str(content_sha or "")
+        if not csha and content is not None:
+            csha = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+        parent = str(parent_op_id or "")
+        with self._lock, self._db:
+            if op_id and self._db.execute("SELECT 1 FROM wiki_ops WHERE op_id=?", (op_id,)).fetchone():
+                return None
+            if origin_seq is None:
+                row = self._db.execute(
+                    "SELECT COALESCE(MAX(origin_seq), 0) FROM wiki_ops WHERE origin_device=?",
+                    (dev,),
+                ).fetchone()
+                seq = int(row[0]) + 1
+            else:
+                seq = int(origin_seq)
+                if self._db.execute(
+                    "SELECT 1 FROM wiki_ops WHERE origin_device=? AND origin_seq=?",
+                    (dev, seq),
+                ).fetchone():
+                    return None
+            oid = str(op_id or "").strip()
+            if not oid:
+                raw_key = f"{dev}|{seq}|{action}|{rel}|{csha}|{parent}".encode("utf-8")
+                oid = hashlib.sha256(raw_key).hexdigest()[:24]
+            self._db.execute(
+                "INSERT INTO wiki_ops("
+                "op_id,origin_device,origin_name,origin_seq,action,path,title,content,content_sha,parent_op_id,created_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (oid, dev, name, seq, action, rel, str(title or "")[:200], content, csha, parent, ts),
+            )
+        return {
+            "op_id": oid,
+            "origin_device": dev,
+            "origin_name": name,
+            "origin_seq": seq,
+            "action": action,
+            "path": rel,
+            "title": str(title or "")[:200],
+            "content": content,
+            "content_sha": csha,
+            "parent_op_id": parent,
+            "created_at": ts,
+        }
+
+    def list_wiki_ops(self, *, since: float = 0.0, limit: int = 500) -> list[dict[str, Any]]:
+        cap = max(1, min(1000, int(limit or 500)))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM wiki_ops WHERE created_at>=? ORDER BY created_at ASC, id ASC LIMIT ?",
+                (float(since or 0.0), cap),
+            ).fetchall()
+        return [self._row_wiki_op(r) for r in rows]
+
+    def list_wiki_op_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT op_id FROM wiki_ops").fetchall()
+        return {str(r[0]) for r in rows}
 
     def conversation_starts(self):
         with self._lock:

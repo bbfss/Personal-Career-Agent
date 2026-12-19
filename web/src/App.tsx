@@ -10,6 +10,7 @@ import {
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox from "./pages/Inbox";
+import ActivityPopup from "./components/ActivityPopup";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { AssistantDock } from "./components/Assistant";
 import { useEnrollState } from "./components/EnrollWait";
@@ -933,6 +934,7 @@ export default function App() {
         <main id="main-content" tabIndex={-1} className="app-card">
           <DeviceBanner route={route} />
           <ApprovalBanner />
+          <ActivityPopup />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
           <div className="flex min-h-0 flex-1">
           <div data-pages className="min-h-0 min-w-0 flex-1">

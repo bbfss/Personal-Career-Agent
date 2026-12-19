@@ -1901,7 +1901,15 @@ def create_app() -> FastAPI:
             raise HTTPException(422, str(e))
         if request_id is not None:
             S.store.record_created_resource("agent_create", request_id, a["id"])
-        publish_version_change(a["id"])
+        S.store.publish({
+            "type": "agent",
+            "agent_id": a["id"],
+            "action": "create",
+            "name": str(a.get("name") or a["id"]),
+            "actor": str(getattr(S.access, "name", "") or "本机"),
+            "device_id": str(getattr(S.access, "device_id", "") or "local"),
+        })
+        S.store.publish({"type": "persona", "persona_id": a["id"]})
         return agent_payload(a)
 
     @app.patch("/api/agents/{aid}")
@@ -1923,6 +1931,13 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/agents/{aid}")
     def delete_agent(aid: str):
+        cur_name = aid
+        try:
+            cur = S.staff.get(aid, full=False)
+            if cur and cur.get("name"):
+                cur_name = str(cur["name"])
+        except Exception:
+            pass
         with assignment_lock:
             try:
                 heir = S.staff.delete(aid)
@@ -1934,7 +1949,15 @@ def create_app() -> FastAPI:
             n = S.store.reassign(aid, heir)
             for cid in affected:
                 cancel_debounce(cid)
-        S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
+        S.store.publish({
+            "type": "agent",
+            "agent_id": aid,
+            "deleted": True,
+            "action": "delete",
+            "name": cur_name,
+            "actor": str(getattr(S.access, "name", "") or "本机"),
+            "device_id": str(getattr(S.access, "device_id", "") or "local"),
+        })
         S.store.publish({"type": "persona", "persona_id": aid, "deleted": True})
         return {"ok": True, "reassigned_to": heir, "reassigned": n}
 

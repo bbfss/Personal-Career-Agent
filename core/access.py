@@ -451,9 +451,14 @@ def tunnel_forbidden(path):
 
 
 def operate_only(path):
-    """读取也要 operate 权限的接口：助理对话里汇总了客户资料，只读访客不能看。直连、隧道、宿主代理三条路径同一判断。"""
+    """读取也要 operate 权限的接口：助理对话与多设备 Wiki 同步账本仅限可操作端访问。直连、隧道、宿主代理三条路径同一判断。"""
     path = path.rstrip("/")
-    return path == "/api/assistant" or path.startswith("/api/assistant/")
+    return (
+        path == "/api/assistant"
+        or path.startswith("/api/assistant/")
+        or path == "/api/wiki/sync"
+        or path.startswith("/api/wiki/sync/")
+    )
 
 
 def authorize(request: Request):
@@ -598,7 +603,7 @@ def info(request: Request, response: Response):
     caps = (
         ["remote_only", "scoped_sessions", "sse_resume"]
         if remote_only
-        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "contact_expect_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1", "agent_versions_v1", "boss_feed_v1", "assistant_v1"]
+        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "contact_expect_v1", "wiki_write_v1", "wiki_sync_v1", "update_v1", "status_auto_reply_v1", "agent_versions_v1", "boss_feed_v1", "assistant_v1"]
     )
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": detect_platform(),

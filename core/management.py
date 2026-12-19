@@ -12,6 +12,7 @@ import yaml
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import wiki_sync
 from .workspace import Doc, coerce, dump_doc, dump_wiki, parse_wiki
 from .workspace_files import Problem, atomic, commit, local_path, revision, sha
 from .workspace_config import SYSTEM_FIELDS, config
@@ -559,9 +560,17 @@ def _wiki_actor_label(request: Request, s) -> str:
         label = str(remote.get("label") or remote.get("client_label") or "").strip()
         if label:
             return label
-    device = getattr(s, "device", None)
-    name = str(getattr(device, "name", "") or "").strip()
-    return name or "本机"
+    _, name = wiki_sync.device_identity(s)
+    return name
+
+
+def _schedule_wiki_push(s, op: dict[str, Any] | None) -> None:
+    if not op:
+        return
+    conn = getattr(s, "connector", None)
+    fn = getattr(conn, "schedule_wiki_push", None)
+    if callable(fn):
+        fn(op)
 
 
 def write_wiki(s, doc, changes, receipt_path=None, body=None, *, action: str = "update", actor: str = "本机"):
@@ -584,6 +593,16 @@ def write_wiki(s, doc, changes, receipt_path=None, body=None, *, action: str = "
     save_receipt(writes, receipt_path, body, result)
     commit(s.ws.root, writes)
     is_private = doc.meta.get("agent_access") is False
+    op = None
+    if hasattr(s.store, "record_wiki_op"):
+        op = wiki_sync.record_local_op(
+            s,
+            action,
+            result["path"],
+            title=str(result.get("title") or ""),
+            content=text,
+            actor=actor,
+        )
     if hasattr(s.store, "add_wiki_change"):
         s.store.add_wiki_change(
             action,
@@ -592,10 +611,20 @@ def write_wiki(s, doc, changes, receipt_path=None, body=None, *, action: str = "
             actor=actor,
             is_private=is_private,
         )
-    ev = dict(type="wiki", path=result["path"], action=action, actor=actor)
+    ev: dict[str, Any] = dict(
+        type="wiki",
+        path=result["path"],
+        action=action,
+        actor=actor,
+        origin_device=op["origin_device"] if op else wiki_sync.device_identity(s)[0],
+        origin_name=op["origin_name"] if op else actor,
+    )
+    if op:
+        ev["op_id"] = op["op_id"]
     if not is_private:
         ev["title"] = str(result.get("title") or "")
     s.store.publish(ev)
+    _schedule_wiki_push(s, op)
     return result
 
 
@@ -634,13 +663,50 @@ def delete_doc(request: Request, path: str, rev: str):
         trash = local_path(s.ws.root, Path(".trash") / uuid4().hex / rel)
         trash.parent.mkdir(parents=True, exist_ok=True)
         doc.path.replace(trash)
+        op = None
+        if hasattr(s.store, "record_wiki_op"):
+            op = wiki_sync.record_local_op(s, "delete", rel, title=title, content=None, actor=actor)
         if hasattr(s.store, "add_wiki_change"):
             s.store.add_wiki_change("delete", rel, title=title, actor=actor, is_private=is_private)
-        ev = dict(type="wiki", path=rel, action="delete", actor=actor, deleted=True)
+        ev: dict[str, Any] = dict(
+            type="wiki",
+            path=rel,
+            action="delete",
+            actor=actor,
+            origin_device=op["origin_device"] if op else wiki_sync.device_identity(s)[0],
+            origin_name=op["origin_name"] if op else actor,
+            deleted=True,
+        )
+        if op:
+            ev["op_id"] = op["op_id"]
         if not is_private:
             ev["title"] = title
         s.store.publish(ev)
+        _schedule_wiki_push(s, op)
         return dict(ok=True, path=rel)
+
+
+class WikiSyncApplyBody(Body):
+    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
+
+
+@router.get("/wiki/sync/ops")
+def list_wiki_sync_ops(request: Request, since: float = 0.0, limit: int = 500):
+    s = state(request)
+    with s.ws.transaction():
+        wiki_sync.bootstrap_local_wiki_ops(s)
+    did, dname = wiki_sync.device_identity(s)
+    return {
+        "device_id": did,
+        "device_name": dname,
+        "ops": s.store.list_wiki_ops(since=since, limit=limit),
+    }
+
+
+@router.post("/wiki/sync/apply")
+def apply_wiki_sync_ops(request: Request, body: WikiSyncApplyBody):
+    s = state(request)
+    return wiki_sync.apply_remote_ops(s, body.ops)
 
 
 @router.get("/wiki/categories")

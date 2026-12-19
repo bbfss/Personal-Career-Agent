@@ -200,6 +200,31 @@ export interface WikiDoc extends WikiEntry { meta: Record<string, unknown>; body
 export interface WikiDocCreate { request_id?: string; title: string; category?: string; body: string; agent_access?: boolean }
 export interface WikiDocUpdate { path: string; revision: string; title?: string; category?: string; body?: string; agent_access?: boolean }
 export interface WikiHit { path: string; title: string; snippet: string; score: number; meta: Record<string, unknown> }
+export interface WikiSyncOp {
+  op_id: string;
+  origin_device: string;
+  origin_name: string;
+  origin_seq: number;
+  action: "create" | "update" | "delete";
+  path: string;
+  title: string;
+  content: string | null;
+  content_sha: string;
+  parent_op_id: string;
+  created_at: number;
+}
+export interface WikiSyncOpsPayload {
+  device_id: string;
+  device_name: string;
+  ops: WikiSyncOp[];
+}
+export interface WikiSyncApplyResult {
+  applied: number;
+  skipped: number;
+  conflicts: number;
+  rejected: number;
+  items: { op_id: string; path: string; action: string; conflict: boolean }[];
+}
 
 export interface SkillSummary {
   id: string;
@@ -330,14 +355,37 @@ export type ServerEvent =
   | { type: "account.changed" | "account.revoked" | "fleet.changed"; contact_id?: never }
   | { type: "enroll.pin_rejected"; request_id: string; attempts_left: number; contact_id?: never }
   | { type: "assistant.step"; request_id: string; text: string; contact_id?: never }
-  | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
+  | {
+      type: "agent";
+      agent_id: string;
+      deleted?: boolean;
+      action?: "create" | "update" | "delete";
+      name?: string;
+      actor?: string;
+      device_id?: string;
+      contact_id?: never;
+    }
   | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "channel"; account_id: string; deleted?: boolean; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "workspace"; revision: string; contact_id?: never }
   | { type: "client_schema"; revision: string; contact_id?: never }
-  | { type: "wiki"; path?: string; deleted?: boolean; categories?: boolean; contact_id?: never }
+  | {
+      type: "wiki";
+      path?: string;
+      deleted?: boolean;
+      categories?: boolean;
+      action?: "create" | "update" | "delete";
+      title?: string;
+      actor?: string;
+      origin_device?: string;
+      origin_name?: string;
+      op_id?: string;
+      remote?: boolean;
+      conflict?: boolean;
+      contact_id?: never;
+    }
   | { type: "message"; message: Message; unread?: number }
   | { type: "draft"; contact_id: string; draft: ActiveDraft | null; cleared_id?: string }
   | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }

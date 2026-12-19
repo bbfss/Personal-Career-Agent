@@ -24,6 +24,7 @@ from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import anyio
@@ -515,6 +516,7 @@ class Connector:
         self._room_tokens_at = time.monotonic()
         self._room_rate_lock = asyncio.Lock()
         self._periodic_sync_task = None
+        self._wiki_syncing: set[str] = set()
 
         self.oauth = {}
         self.tasks = set()
@@ -1169,9 +1171,11 @@ class Connector:
                 self.presence = {e["fp"]: e for e in event["endpoints"]}
                 self.presence_synced = True
                 self.event("fleet.changed")
+                self._schedule_wiki_sync_for_online_peers()
             elif kind == "presence.update":
                 if event["online"]:
                     self.presence[event["fp"]] = event
+                    self._schedule_wiki_sync_for_fp(event["fp"])
                 else:
                     self.presence.pop(event["fp"], None)
                     for key, link in list(self.links.items()):
@@ -1453,6 +1457,126 @@ class Connector:
             await link.close()
             for key in [key for key, active in list(self.links.items()) if active is link]:
                 self.links.pop(key, None)
+
+    async def peer_json(
+        self,
+        device: str,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        query: str = "",
+        timeout: float = 15.0,
+    ) -> tuple[int, Any]:
+        """通过本机与对端的端到端加密隧道发起内部 JSON API 请求。"""
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+        req_headers = [("content-type", "application/json")] if payload is not None else []
+        req_meta = {"method": method, "path": path, "query": query, "headers": req_headers}
+        link = await self.peer(device)
+        try:
+            stream = await link.mux.open(req_meta)
+        except ConnectionError:
+            self._drop_link(link)
+            link = await self.peer(device)
+            stream = await link.mux.open(req_meta)
+        try:
+            if raw_body:
+                await stream.write(raw_body)
+            await stream.frame(p.MUX_END)
+            meta = await asyncio.wait_for(stream.headers, timeout)
+            if not meta:
+                raise ConnectionError("Peer disconnected")
+            chunks: list[bytes] = []
+            while True:
+                chunk = await asyncio.wait_for(stream.read(), timeout)
+                if chunk is None:
+                    break
+                chunks.append(chunk)
+            status = int(meta.get("status") or 0)
+            body_bytes = b"".join(chunks)
+            return status, (json.loads(body_bytes.decode("utf-8")) if body_bytes else None)
+        finally:
+            await stream.release(cancel=not stream.ended)
+
+    def _wiki_peer_ids(self, *, fp_filter: str | None = None) -> list[str]:
+        if self.remote_only or getattr(self.state, "ws", None) is None:
+            return []
+        peers: list[str] = []
+        for m in self.fleet.members():
+            did = m.get("device_id")
+            pub = m.get("public_key")
+            if not did or not pub or did == self.access.device_id or m.get("kind") != "device":
+                continue
+            fp = fingerprint(pub)
+            if fp_filter and fp != fp_filter:
+                continue
+            if self.fleet.member_scope_for_device(self.access.public_key, did) != "operate":
+                continue
+            if fp in self.presence or self.hints.get(pub):
+                peers.append(did)
+        return peers
+
+    def _schedule_wiki_sync_for_online_peers(self) -> None:
+        for did in self._wiki_peer_ids():
+            self.background(self.sync_wiki_with_peer(did))
+
+    def _schedule_wiki_sync_for_fp(self, fp: str) -> None:
+        for did in self._wiki_peer_ids(fp_filter=fp):
+            self.background(self.sync_wiki_with_peer(did))
+
+    def schedule_wiki_push(self, op: dict[str, Any]) -> None:
+        """从同步路由触发后台异步广播：绝不阻塞本机保存，离线设备等上线后再追平。"""
+        if self.remote_only or getattr(self.state, "ws", None) is None:
+            return
+        loop = getattr(self, "loop", None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(lambda: self.background(self.push_wiki_op(op)))
+        except RuntimeError:
+            pass
+
+    async def push_wiki_op(self, op: dict[str, Any]) -> None:
+        peers = self._wiki_peer_ids()
+        if not peers:
+            return
+
+        async def _send_one(did: str) -> None:
+            try:
+                await self.peer_json(did, "POST", "/api/wiki/sync/apply", {"ops": [op]})
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Wiki push to %s skipped (%s)", did, type(exc).__name__)
+
+        await asyncio.gather(*(_send_one(did) for did in peers), return_exceptions=True)
+
+    async def sync_wiki_with_peer(self, device_id: str) -> None:
+        """与指定在线对端双向追平 Wiki 操作账本（先拉缺失再推差量，全程幂等）。"""
+        if self.remote_only or getattr(self.state, "ws", None) is None or device_id in self._wiki_syncing:
+            return
+        self._wiki_syncing.add(device_id)
+        try:
+            from . import wiki_sync
+
+            def _prep_local():
+                with self.state.ws.transaction():
+                    wiki_sync.bootstrap_local_wiki_ops(self.state)
+                return self.state.store.list_wiki_ops(limit=500)
+
+            local_ops = await asyncio.to_thread(_prep_local)
+            status, payload = await self.peer_json(device_id, "GET", "/api/wiki/sync/ops")
+            if status != 200 or not isinstance(payload, dict):
+                return
+            remote_ops = payload.get("ops") or []
+            if remote_ops:
+                await asyncio.to_thread(wiki_sync.apply_remote_ops, self.state, remote_ops)
+            remote_ids = {str(o.get("op_id") or "") for o in remote_ops if isinstance(o, dict)}
+            missing_on_peer = [o for o in local_ops if o["op_id"] not in remote_ids]
+            if missing_on_peer:
+                await self.peer_json(device_id, "POST", "/api/wiki/sync/apply", {"ops": missing_on_peer})
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Wiki catch-up sync with %s skipped (%s)", device_id, type(exc).__name__)
+        finally:
+            self._wiki_syncing.discard(device_id)
 
 
 @router.websocket("/api/tunnel")
