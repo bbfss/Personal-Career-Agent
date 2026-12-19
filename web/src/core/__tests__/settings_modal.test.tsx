@@ -39,6 +39,11 @@ describe("settings fuzzy search engine", () => {
     const moIds = searchSettings("模").map((r) => r.item.id);
     expect(moIds.indexOf("chat-models")).toBeLessThan(moIds.indexOf("workspace-modules"));
     expect(moIds.indexOf("appearance-mode")).toBeLessThan(moIds.indexOf("workspace-modules"));
+    // 新增通用布局与绑定搜索项
+    expect(searchSettings("收起侧栏")[0]?.item.id).toBe("sidebar-collapsed");
+    expect(searchSettings("客户档案")[0]?.item.id).toBe("profile-dock");
+    expect(searchSettings("云同步").some((r) => r.item.id === "account-profile")).toBe(true);
+    expect(searchSettings("绑定微信").some((r) => r.item.id === "login-methods")).toBe(true);
   });
 
   it("filters platform- and host-gated items accurately", () => {

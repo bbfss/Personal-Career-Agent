@@ -22,6 +22,7 @@ import { BusinessSettings, DeleteDialog, FieldEditor } from "./Fields";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 import { openPermissionOnboardingModal, platformDisplayName, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
 import { SettingsRow, SettingsSection } from "../components/SettingsModal";
+import { setProfileDockPref, setSidebarCollapsedPref, useProfileDockPref, useSidebarCollapsedPref } from "../prefs";
 
 // 开发进度入口按需懒加载：托管构建下随工作台一起受认证门与私有资源鉴权保护
 const ProgressSettingsSection = lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
@@ -887,6 +888,7 @@ function ContactDetail({ id, device, onLoad, onClose }: { id: string; device: De
 // ---------------------------------------------------------------- 设置
 
 function ServerAddress() {
+  const [open, setOpen] = useState(false);
   const [v, setV] = useState(storedApiBase);
   const [state, setState] = useState<{ busy?: boolean; ok?: string; err?: string }>({});
   const effective = localBase() || "同源";
@@ -904,48 +906,165 @@ function ServerAddress() {
     saveApiBase(v);
     location.reload();
   };
+  const cancel = () => {
+    setOpen(false);
+    setV(storedApiBase());
+    setState({});
+  };
   return (
-    <SettingsSection id="setting-server-address" title="服务器地址">
-      <div className="px-4 py-4">
-        <label className="block">
-          <span className="sr-only">服务器地址</span>
-          <input
-            className="input font-mono"
-            inputMode="url"
-            type="url"
-            name="api-base"
-            autoComplete="off"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            placeholder={envApiBase() || "留空表示与页面同源"}
-            value={v}
-            onChange={(e) => {
-              setV(e.target.value);
-              setState({});
-            }}
-            onKeyDown={(e) => e.key === "Enter" && test()}
-          />
-        </label>
-        <div className="mt-2 text-2xs text-muted">
-          当前：<span className="font-mono">{effective}</span>
+    <SettingsRow
+      id="setting-server-address"
+      title="服务器地址"
+      description={<span className="break-all font-mono">{effective}</span>}
+      control={!open && <button type="button" className="btn-outline" onClick={() => setOpen(true)}>修改</button>}
+    >
+      {open && (
+        <div className="mt-3 flex flex-col gap-2.5">
+          <label className="block">
+            <span className="sr-only">服务器地址</span>
+            <input
+              autoFocus
+              className="input font-mono"
+              inputMode="url"
+              type="url"
+              name="api-base"
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder={envApiBase() || "留空表示与页面同源"}
+              value={v}
+              onChange={(e) => {
+                setV(e.target.value);
+                setState({});
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void test();
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  cancel();
+                }
+              }}
+            />
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-outline" onClick={() => void test()} disabled={state.busy}>
+              {state.busy && <Spinner className="h-3.5 w-3.5" />}
+              测试连接
+            </button>
+            <button type="button" className="btn-primary" onClick={save} disabled={!dirty}>
+              保存并重新加载
+            </button>
+            <button type="button" className="btn-ghost" onClick={cancel}>取消</button>
+            {state.ok && <span className="text-2xs text-ok" role="status">{state.ok}</span>}
+            {state.err && (
+              <span className="text-2xs text-danger" role="alert">
+                {state.err}
+              </span>
+            )}
+          </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button className="btn-outline" onClick={test} disabled={state.busy}>
-            {state.busy && <Spinner className="h-3.5 w-3.5" />}
-            测试连接
-          </button>
-          <button className="btn-primary" onClick={save} disabled={!dirty}>
-            保存并重新加载
-          </button>
-          {state.ok && <span className="text-2xs text-ok" role="status">{state.ok}</span>}
-          {state.err && (
-            <span className="text-2xs text-danger" role="alert">
-              {state.err}
-            </span>
-          )}
-        </div>
-      </div>
+      )}
+    </SettingsRow>
+  );
+}
+
+function InterfaceSettings() {
+  const { appearance, palette } = useThemeState();
+  const md = useMedia("(min-width: 768px)");
+  const lg = useMedia("(min-width: 1024px)");
+  const xl = useMedia("(min-width: 1280px)");
+  const sidebarPref = useSidebarCollapsedPref();
+  const dockPref = useProfileDockPref();
+  const paletteName = PALETTES.find((p) => p.id === palette)?.name;
+  return (
+    <SettingsSection title="界面">
+      <SettingsRow
+        id="setting-general-theme"
+        title={<span id="general-theme-label">外观</span>}
+        description={paletteName && (
+          <a href={href("settings", "appearance")} className="inline-flex items-center gap-0.5 hover:text-fg">
+            {paletteName} 配色<ChevronRight className="h-3 w-3" aria-hidden />
+          </a>
+        )}
+        control={
+          <div role="radiogroup" aria-labelledby="general-theme-label" className="seg">
+            {MODES.map(({ k, label, icon: Icon }) => (
+              <button
+                key={k}
+                type="button"
+                role="radio"
+                aria-checked={appearance === k}
+                aria-label={label}
+                title={label}
+                className={cx("seg-item h-7 w-8 justify-center px-0", appearance === k && "seg-on")}
+                onClick={() => setAppearance(k)}
+              >
+                <Icon className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+              </button>
+            ))}
+          </div>
+        }
+      />
+      {md && (
+        <SettingsRow
+          id="setting-sidebar-collapsed"
+          title="收起侧栏"
+          control={<Switch checked={sidebarPref ?? !lg} onChange={setSidebarCollapsedPref} label="收起侧栏" />}
+        />
+      )}
+      {md && (
+        <SettingsRow
+          id="setting-profile-dock"
+          title="会话旁显示客户档案"
+          control={<Switch checked={dockPref ?? xl} onChange={setProfileDockPref} label="会话旁显示客户档案" />}
+        />
+      )}
+    </SettingsSection>
+  );
+}
+
+function ConnectionSettings({ onOpenUpdates }: { onOpenUpdates?: () => void }) {
+  const { health, reachable } = useDeviceHealth("local");
+  const remoteOnly = !!useDeviceConn("local")?.isRemoteOnly;
+  const version = platform().appVersion;
+  const [tone, text] =
+    reachable === false ? ["bg-danger", "后端无法连接"]
+    : !reachable ? ["bg-faint", "检测中"]
+    : remoteOnly ? ["bg-ok", "遥控端 · 已连接"]
+    : !health ? ["bg-ok", "后端已连接"]
+    : health.llm ? ["bg-ok", "后端已连接 · LLM 已配置"]
+    : ["bg-warn", "后端已连接 · LLM 未配置"];
+  return (
+    <SettingsSection title="连接与版本">
+      {!platform().managedHost && <ServerAddress />}
+      <SettingsRow
+        id="setting-general-status"
+        title="运行状态"
+        description={
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden className={cx("h-1.5 w-1.5 shrink-0 rounded-full", tone)} />
+            {text}
+          </span>
+        }
+        control={
+          <a href={href("settings", "health")} className="btn-ghost">
+            诊断<ChevronRight className="h-3.5 w-3.5" aria-hidden />
+          </a>
+        }
+      />
+      {onOpenUpdates && (
+        <SettingsRow
+          id="setting-app-updates"
+          title="版本"
+          description={version ? <span className="font-mono tabular-nums">{version}</span> : undefined}
+          control={
+            <button type="button" className="btn-outline" onClick={onOpenUpdates}>
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden />检查更新
+            </button>
+          }
+        />
+      )}
     </SettingsSection>
   );
 }
@@ -1132,7 +1251,7 @@ function DesktopAppSection() {
   );
 }
 
-function HealthSettings({ onOpenUpdates }: { onOpenUpdates?: () => void }) {
+function HealthSettings() {
   const { health, reachable } = useDeviceHealth("local");
   const localConn = useDeviceConn("local");
   const conn = localConn?.connState ?? "connecting";
@@ -1152,51 +1271,35 @@ function HealthSettings({ onOpenUpdates }: { onOpenUpdates?: () => void }) {
         ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
       ];
   return (
-    <>
-      <SettingsSection id="setting-health-status" title="健康状态">
-        {rows.map(([name, on, text]) => (
-          <SettingsRow
-            key={name}
-            title={name}
-            control={
-              <span className="flex items-center gap-2 text-[13px] text-muted">
-                <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : name === "后端" && on === false ? "bg-danger" : "bg-faint")} />
-                {text}
-              </span>
-            }
-          />
-        ))}
-        {health?.workspace && (
-          <SettingsRow
-            id="setting-health-workspace"
-            title="工作区路径"
-            control={<span className="max-w-[360px] break-all text-right font-mono text-2xs text-muted">{health.workspace}</span>}
-          />
-        )}
-        {enabled.length > 1 && (
-          <div className="px-4 py-2">
-            <a href={href("environments")} className="row-link text-[13px]">
-              <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
-              <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
-            </a>
-          </div>
-        )}
-      </SettingsSection>
-      {onOpenUpdates && (
-        <SettingsSection id="setting-app-updates" title="应用更新">
-          <SettingsRow
-            title="检查更新"
-            description="查看当前各设备版本与可用更新"
-            control={
-              <button type="button" className="btn-outline" onClick={onOpenUpdates}>
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden />
-                检查更新
-              </button>
-            }
-          />
-        </SettingsSection>
+    <SettingsSection id="setting-health-status" title="健康状态">
+      {rows.map(([name, on, text]) => (
+        <SettingsRow
+          key={name}
+          title={name}
+          control={
+            <span className="flex items-center gap-2 text-[13px] text-muted">
+              <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : name === "后端" && on === false ? "bg-danger" : "bg-faint")} />
+              {text}
+            </span>
+          }
+        />
+      ))}
+      {health?.workspace && (
+        <SettingsRow
+          id="setting-health-workspace"
+          title="工作区路径"
+          control={<span className="max-w-[360px] break-all text-right font-mono text-2xs text-muted">{health.workspace}</span>}
+        />
       )}
-    </>
+      {enabled.length > 1 && (
+        <div className="px-4 py-2">
+          <a href={href("environments")} className="row-link text-[13px]">
+            <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
+            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
+          </a>
+        </div>
+      )}
+    </SettingsSection>
   );
 }
 
@@ -1207,12 +1310,13 @@ export function Settings({ section = "general", onOpenUpdates }: { section?: "ge
         {section === "appearance" ? (
           <AppearanceSettings />
         ) : section === "health" ? (
-          <HealthSettings onOpenUpdates={onOpenUpdates} />
+          <HealthSettings />
         ) : (
           <>
             <BusinessSettings />
-            {!platform().managedHost && <ServerAddress />}
+            <InterfaceSettings />
             <DesktopAppSection />
+            <ConnectionSettings onOpenUpdates={onOpenUpdates} />
             <Optional><ProgressSettingsSection /></Optional>
           </>
         )}

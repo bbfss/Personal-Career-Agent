@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, type LucideIcon } from "lucide-react";
+import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, Laptop, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -19,6 +19,7 @@ import { isSettingsPage, SettingsModal } from "./components/SettingsModal";
 import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDialog } from "./components/Updates";
 import { prepareMedia } from "./core/tunnel/transport";
 import { PRODUCT_NAME } from "./Gate";
+import { setSidebarCollapsedPref, useSidebarCollapsedPref } from "./prefs";
 
 // 开发进度页与入口按需懒加载：云端托管构建下随工作台一起受认证门与私有资源鉴权保护
 const progressPage = () => import("./pages/Progress");
@@ -142,27 +143,11 @@ class Boundary extends Component<{ children: ReactNode }, { err: Error | null }>
 
 // ---------------------------------------------------------------- 侧边栏
 
-const COLLAPSE_KEY = "sidebar-collapsed";
 function useCollapsed() {
   const md = useMedia("(min-width: 1024px)");
-  const [stored, setStored] = useState<boolean | null>(() => {
-    try {
-      const v = localStorage.getItem(COLLAPSE_KEY);
-      return v === null ? null : v === "1";
-    } catch {
-      return null;
-    }
-  });
+  const stored = useSidebarCollapsedPref();
   const collapsed = stored ?? !md;
-  const toggle = () => {
-    const v = !collapsed;
-    setStored(v);
-    try {
-      localStorage.setItem(COLLAPSE_KEY, v ? "1" : "0");
-    } catch {
-      /* 隐私模式 */
-    }
-  };
+  const toggle = () => setSidebarCollapsedPref(!collapsed);
   return [collapsed, toggle] as const;
 }
 
@@ -197,8 +182,8 @@ function NavLink({
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-/** 左栏底部设备卡片：展示本机与当前在线设备数量，不把离线历史设备当成故障告警 */
-function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
+/** 左栏底部角色与连接状态胶囊：极简区分本机 AI 服务端 / 客户端，点击进入「环境与账号」 */
+function ConnectionStatus({ collapsed, active }: { collapsed: boolean; active: boolean }) {
   useUpdatesRevision();
   const enabled = useEnabledConns();
   const online = enabled.filter((c) => c.status.phase === "online");
@@ -245,27 +230,65 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     text = `在线 · ${Math.max(1, online.length)} 台设备`;
     dot = "bg-ok";
   }
-  const link = enabled.length > 1 || noLocalAgent || !!platform().isDesktop;
-  const name = controlOnly ? "网页控制端" : remoteOnly ? "遥控端" : "本机 AI 服务端";
-  const label = `${name} · ${text}`;
-  const body = collapsed
-    ? <span className={cx("h-[7px] w-[7px] rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
-    : <>
-      <span className={cx("h-[7px] w-[7px] shrink-0 rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
-      <span className="min-w-0 flex-1 leading-4">
-        <span className="block truncate text-[12px] font-medium text-sidebar-fg">{name}</span>
-        <span className="block truncate text-[11px] leading-[14px] text-sidebar-muted">{text}</span>
-      </span>
-      {isMock() && <span className="shrink-0 text-[11px] text-sidebar-muted" title="当前使用演示数据">演示</span>}
-      {link && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sidebar-muted" aria-hidden />}
-    </>;
-  const sr = collapsed && <span className="sr-only">{label}</span>;
-  const cls = collapsed
-    ? "mx-auto flex h-8 w-8 items-center justify-center rounded-lg"
-    : "flex min-h-[46px] items-center gap-2.5 rounded-lg border border-line bg-panel px-2.5 py-2";
-  return link
-    ? <a href={href("environments")} className={cx(cls, "transition-colors hover:bg-hover")} title={label}>{body}{sr}</a>
-    : <div className={cls} role="status" title={label}>{body}{sr}</div>;
+  const RoleIcon = controlOnly ? Globe : remoteOnly ? Laptop : Server;
+  const shortRole = noLocalAgent ? "客户端" : "服务端";
+  const fullName = controlOnly ? "网页客户端" : remoteOnly ? "桌面客户端（仅远程遥控）" : "本机 AI 服务端";
+  const label = [fullName, text, isMock() && "演示"].filter(Boolean).join(" · ");
+  const isError = dot === "bg-danger";
+  const pulse = dot === "bg-warn" || dot === "bg-primary";
+  if (collapsed) {
+    return (
+      <a
+        href={href("environments")}
+        aria-current={active ? "page" : undefined}
+        aria-label={label}
+        title={label}
+        className={cx("nav-link nav-collapsed relative", active && "nav-active")}
+      >
+        <RoleIcon className={cx("h-4 w-4 shrink-0", isError && "text-danger")} strokeWidth={1.75} aria-hidden />
+        <span
+          className={cx(
+            "pointer-events-none absolute bottom-1 right-1.5 h-2 w-2 rounded-full ring-2 ring-sidebar",
+            dot,
+            pulse && "animate-pulse",
+          )}
+          aria-hidden
+        />
+      </a>
+    );
+  }
+  return (
+    <a
+      href={href("environments")}
+      aria-current={active ? "page" : undefined}
+      aria-label={label}
+      title={label}
+      className={cx(
+        "ml-auto inline-flex h-7 max-w-full min-w-0 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition-colors duration-100",
+        active
+          ? "border-line bg-select text-sidebar-fg"
+          : isError
+            ? "border-danger/30 bg-danger-soft/70 text-danger hover:bg-danger-soft"
+            : "border-line/70 bg-sidebar-hover text-sidebar-muted hover:border-line hover:bg-hover hover:text-sidebar-fg",
+      )}
+    >
+      <span
+        className={cx(
+          "h-[6px] w-[6px] shrink-0 rounded-full",
+          dot,
+          dot === "bg-ok" && "ring-2 ring-ok/20",
+          isError && "ring-2 ring-danger/20",
+          pulse && "animate-pulse",
+        )}
+        aria-hidden
+      />
+      <RoleIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
+      <span className="truncate">{shortRole}</span>
+      {dot === "bg-ok" && online.length > 1 && (
+        <span className="shrink-0 text-[11px] tabular-nums opacity-70">{online.length}</span>
+      )}
+    </a>
+  );
 }
 
 /** 左上角与窗口标题：始终显示当前选中的设备名，多台汇总时显示「全部设备」 */
@@ -485,14 +508,28 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
           <NavLink page="channels" label="渠道接入" icon={Globe} collapsed={collapsed} active={route.page === "channels"} />
         </div>
       </div>
-      <div className="shrink-0 space-y-1.5 pt-1.5">
-        <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
-          <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings && route.page !== "channels"} />
-          <Optional><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Optional>
-          <UpdateButton collapsed={collapsed} onOpen={onUpdates} />
-          {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
-        </div>
-        <ConnectionStatus collapsed={collapsed} />
+      <div className={cx("shrink-0 border-t border-sidebar-border/60 pt-2.5", collapsed ? "flex flex-col items-center gap-1" : "flex items-center gap-1")}>
+        <a
+          href={href("settings")}
+          aria-current={settings && route.page !== "channels" && route.page !== "environments" && route.page !== "account" ? "page" : undefined}
+          aria-label="设置"
+          title="设置"
+          className={cx(
+            "nav-link nav-collapsed",
+            !collapsed && "h-7 min-h-0 w-7 shrink-0 rounded-lg",
+            settings && route.page !== "channels" && route.page !== "environments" && route.page !== "account" && "nav-active",
+          )}
+        >
+          <SettingsIcon aria-hidden className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+        </a>
+        <Optional><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Optional>
+        <UpdateButton collapsed={collapsed} onOpen={onUpdates} />
+        {collapsed && (
+          <button type="button" className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏">
+            <PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+        )}
+        <ConnectionStatus collapsed={collapsed} active={route.page === "environments" || route.page === "account"} />
       </div>
     </nav>
   );
@@ -966,7 +1003,7 @@ export default function App() {
               <Boundary key={`${route.page}:${route.page === "settings" ? settingsSection : ""}`}>
                 <Suspense fallback={spinner}>
                   {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
-                    <Tools key={route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
+                    <Tools key={route.page === "channels" ? "channels" : route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                   )}
                   {route.page === "settings" && <Settings section={settingsSection} onOpenUpdates={openUpdates} />}
                   {route.page === "environments" && <Environments routeId={route.id} />}

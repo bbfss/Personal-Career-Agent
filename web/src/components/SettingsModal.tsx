@@ -149,6 +149,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     section: "general",
     page: "settings",
     targetId: "setting-workspace-name",
+    revealDisclosure: "workspace-edit",
     keywords: ["名称", "公司名", "组织名", "name", "workspace", "mingcheng"],
     hintTerms: ["名称"],
   },
@@ -158,6 +159,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     section: "general",
     page: "settings",
     targetId: "setting-workspace-description",
+    revealDisclosure: "workspace-edit",
     keywords: ["简介", "描述", "业务介绍", "description", "shuoming"],
     hintTerms: ["工作区业务介绍"],
   },
@@ -171,6 +173,33 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     hintTerms: ["工作区预设"],
   },
   {
+    id: "general-theme",
+    title: "快速切换外观",
+    section: "general",
+    page: "settings",
+    targetId: "setting-general-theme",
+    keywords: ["快速切换", "日夜切换", "深浅切换", "浅色", "深色", "跟随系统"],
+    hintTerms: ["浅色 / 深色 / 跟随系统"],
+  },
+  {
+    id: "sidebar-collapsed",
+    title: "收起侧栏",
+    section: "general",
+    page: "settings",
+    targetId: "setting-sidebar-collapsed",
+    keywords: ["侧栏", "侧边栏", "导航", "折叠", "收起", "sidebar", "collapse", "cebianlan", "shouqi"],
+    hintTerms: ["侧边栏折叠"],
+  },
+  {
+    id: "profile-dock",
+    title: "会话旁显示客户档案",
+    section: "general",
+    page: "settings",
+    targetId: "setting-profile-dock",
+    keywords: ["档案", "客户资料", "右侧栏", "停靠", "面板", "profile", "panel", "dock", "dangan"],
+    hintTerms: ["会话右侧档案栏"],
+  },
+  {
     id: "server-address",
     title: "服务器地址",
     section: "general",
@@ -179,6 +208,24 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     nonManagedHostOnly: true,
     keywords: ["后端", "地址", "接口", "api", "base url", "endpoint", "server", "测试连接", "同源", "fuwuqi"],
     hintTerms: ["后端 API 地址", "测试连接"],
+  },
+  {
+    id: "general-status",
+    title: "运行状态",
+    section: "general",
+    page: "settings",
+    targetId: "setting-general-status",
+    keywords: ["状态", "连接", "后端", "llm", "status", "zhuangtai"],
+    hintTerms: ["后端与模型连接"],
+  },
+  {
+    id: "app-updates",
+    title: "版本与检查更新",
+    section: "general",
+    page: "settings",
+    targetId: "setting-app-updates",
+    keywords: ["更新", "升级", "版本", "release", "update", "upgrade", "version", "gengxin", "banben"],
+    hintTerms: ["检查并更新各设备"],
   },
   {
     id: "close-behavior",
@@ -335,8 +382,8 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     section: "environments",
     page: "environments",
     targetId: "setting-account-card",
-    keywords: ["账号", "登录", "退出", "注销", "用户", "account", "sign out", "logout", "login", "zhanghao"],
-    hintTerms: ["当前登录账号"],
+    keywords: ["账号", "登录", "登录云账号", "云同步", "本机独立运行", "退出", "注销", "用户", "account", "sign in", "sign out", "logout", "login", "sync", "zhanghao", "yuntongbu"],
+    hintTerms: ["云账号与同步状态"],
   },
   {
     id: "desktop-role",
@@ -345,7 +392,7 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     page: "environments",
     targetId: "setting-desktop-role",
     desktopOnly: true,
-    keywords: ["运行 ai 服务端", "仅远程遥控", "遥控端", "role", "remote only", "host", "juese"],
+    keywords: ["运行 ai 服务端", "仅远程遥控", "遥控端", "服务端", "客户端", "role", "remote only", "host", "server", "client", "juese"],
     hintTerms: ["运行 AI 服务端 / 仅远程遥控"],
   },
   {
@@ -364,8 +411,8 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     page: "environments",
     targetId: "setting-login-methods",
     revealDisclosure: "login-methods",
-    keywords: ["邮箱登录", "验证码", "第三方应用", "google", "oauth", "其他设备确认登录", "身份绑定", "解绑", "denglu", "youxiang"],
-    hintTerms: ["邮箱 / 第三方应用 / 其他设备确认"],
+    keywords: ["邮箱登录", "验证码", "第三方应用", "google", "微信", "qq", "oauth", "其他设备确认登录", "绑定", "绑定邮箱", "绑定微信", "绑定 qq", "绑定 google", "绑定第三方", "身份绑定", "解绑", "bind", "link", "denglu", "youxiang", "bangding"],
+    hintTerms: ["绑定邮箱 / 第三方应用 / 其他设备确认"],
   },
   {
     id: "lan-access",
@@ -438,16 +485,6 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     targetId: "setting-health-workspace",
     keywords: ["数据目录", "路径", "文件夹", "workspace", "path", "dir", "lujing"],
     hintTerms: ["本地数据目录"],
-  },
-  {
-    id: "app-updates",
-    title: "版本与检查更新",
-    section: "health",
-    page: "settings",
-    routeId: "health",
-    targetId: "setting-app-updates",
-    keywords: ["更新", "升级", "版本", "release", "update", "upgrade", "version", "gengxin", "banben"],
-    hintTerms: ["检查并更新各设备"],
   },
 ];
 
@@ -642,7 +679,28 @@ export function searchSettings(
         }
       }
 
-      const best = Math.max(titleScore, sectionScore, groupScore, kwBest);
+      let best = Math.max(titleScore, sectionScore, groupScore, kwBest);
+      // 无空格复合词兜底（如「微信解绑」「暗黑模式」）：拆成两段均高分命中当前项各字段，避免误匹配
+      if (best <= 0 && token.length >= 4) {
+        const fields = [item.title, sectionLabel, ...hintTerms, ...keywords];
+        const strongHit = (part: string) => {
+          let top = 0;
+          for (const f of fields) {
+            const s = matchSingleField(f, part);
+            if (s >= 65 && s > top) top = s;
+          }
+          return top;
+        };
+        for (let cut = 2; cut <= token.length - 2; cut++) {
+          const left = strongHit(token.slice(0, cut));
+          if (!left) continue;
+          const right = strongHit(token.slice(cut));
+          if (right) {
+            best = Math.round(((left + right) / 2) * 0.68);
+            break;
+          }
+        }
+      }
       if (best <= 0) return;
 
       totalScore += best;

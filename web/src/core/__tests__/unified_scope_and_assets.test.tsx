@@ -168,7 +168,8 @@ vi.mock("../index", async (importOriginal) => {
 
 let detailPlugins: Plugin[] = [];
 
-vi.mock("../../management", () => ({
+vi.mock("../../management", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../management")>(),
   useChannels: () => ({ accounts: [], drivers: [], error: "", reload: vi.fn() }),
   usePlugins: () => ({ plugins: detailPlugins, error: "", reload: vi.fn() }),
   useSkills: () => ({ skills: skillList, error: "", reload: vi.fn() }),

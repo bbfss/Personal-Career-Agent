@@ -3,7 +3,7 @@
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server,
+  ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Cloud, CloudOff, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogIn, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server,
   SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -18,8 +18,8 @@ import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from ".
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useMedia } from "../ui";
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
-import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
-import { SettingsRow, SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
+import { EmailOtp, LoginForm, PROVIDER, signOut, startOAuth, useProviders, type LoginStepHeader, type OAuthId } from "../Gate";
+import { scrollToSettingsTarget, SettingsRow, SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
 
 export { SettingsRow, SettingsSection };
 
@@ -1462,55 +1462,157 @@ function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolea
 }
 
 /** 顶部账号区：已登录为紧凑账号栏，未登录直接内联登录表单；桌面端在同一卡片内切换本机角色 */
-function AccountHeader({ hasOtherOnlineServer, onLan }: { hasOtherOnlineServer: boolean; onLan: () => void }) {
+const ACCOUNT_CARD =
+  "scroll-mt-6 overflow-visible rounded-xl border border-line/70 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.03)] outline-none [&>*+*]:border-t [&>*+*]:border-line/55";
+
+/** 登录云账号弹窗：标题与返回跟随登录步骤，关闭时撤销未完成子步骤 */
+function LoginModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [header, setHeader] = useState<LoginStepHeader>({ title: "登录" });
+  const handleClose = () => {
+    header.onBack?.();
+    onClose();
+  };
+  return (
+    <Modal open={open} onClose={handleClose} title={header.title === "登录" ? "登录云账号" : header.title} width={400}>
+      {header.onBack && (
+        <button
+          type="button"
+          onClick={header.onBack}
+          className="-ml-2 mb-1 inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-sm text-muted transition-colors hover:bg-hover hover:text-fg"
+        >
+          <ChevronLeft className="h-4 w-4" aria-hidden />返回
+        </button>
+      )}
+      {open && <LoginForm onStepChange={setHeader} />}
+    </Modal>
+  );
+}
+
+/** 已绑定登录方式的小图标组 */
+function MethodIcons({ identities }: { identities: CloudIdentity[] }) {
+  const ids = [...new Set(identities.map((i) => i.provider))];
+  if (!ids.length) return null;
+  return (
+    <span aria-hidden className="flex -space-x-1">
+      {ids.slice(0, 3).map((id) => {
+        const Icon = PROVIDER[id].icon;
+        return (
+          <span key={id} className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-panel ring-1 ring-line/70 [&_svg]:h-3 [&_svg]:w-3">
+            <Icon />
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/** 顶部账号卡：未登录说明本机正在独立运行，登录在弹窗中完成；已登录显示账号、同步状态与登录方式入口 */
+function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
+  hasOtherOnlineServer: boolean; onLan: () => void; onManageLogin: () => void;
+}) {
   const st = useEnrollState();
-  const card = "overflow-visible rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)] [&>*+*]:border-t [&>*+*]:border-line/50";
+  const [loginOpen, setLoginOpen] = useState(false);
+  const signedIn = !!st.account;
+  useEffect(() => {
+    if (signedIn && loginOpen) {
+      setLoginOpen(false);
+      toast("已登录云账号", "ok");
+    }
+  }, [signedIn, loginOpen]);
+
+  let card: ReactNode;
   if (!st.account) {
-    return (
-      <SettingsSection id="setting-account-card" title="登录账号">
-        <div className="flex flex-col gap-3 px-3 py-4 sm:px-4">
-          <p className="text-2xs text-muted">登录后，同一账号下的电脑、服务器与手机自动互相发现并连接。</p>
-          <div className="max-w-[380px] space-y-3"><LoginForm /></div>
-          {!isControlOnly() && (
-            <button type="button" className="text-action self-start" onClick={onLan}><Wifi className="h-3.5 w-3.5" />连接到局域网中的其他设备</button>
-          )}
+    const controlOnly = isControlOnly();
+    card = (
+      <section id="setting-account-card" tabIndex={-1} aria-labelledby="account-card-title" className={ACCOUNT_CARD}>
+        <div className="flex flex-col gap-4 px-4 py-4 sm:flex-row sm:items-center">
+          <div className="flex min-w-0 flex-1 items-center gap-3.5">
+            <span aria-hidden className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line/70 bg-sunken text-muted">
+              {controlOnly ? <Wifi className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <h2 id="account-card-title" className="text-[15px] font-semibold text-fg">{controlOnly ? "局域网直连" : "本机独立运行"}</h2>
+                <span className="inline-flex items-center gap-1 rounded-full bg-sunken px-2 py-px text-2xs font-medium text-muted ring-1 ring-inset ring-line/70">
+                  <CloudOff className="h-3 w-3" aria-hidden />未开启云同步
+                </span>
+              </div>
+              <p className="mt-0.5 text-2xs leading-4 text-muted">登录云账号后，同账号的电脑、服务器与手机自动互连。</p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {!controlOnly && (
+              <button type="button" className="btn-outline" onClick={onLan}><Wifi className="h-3.5 w-3.5" aria-hidden />局域网直连</button>
+            )}
+            <button type="button" className="btn-primary" onClick={() => setLoginOpen(true)}><LogIn className="h-3.5 w-3.5" aria-hidden />登录云账号</button>
+          </div>
         </div>
         <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
-      </SettingsSection>
+      </section>
+    );
+  } else {
+    const a = st.account;
+    card = (
+      <section id="setting-account-card" tabIndex={-1} aria-label="账号" className={ACCOUNT_CARD}>
+        <div className="flex flex-col gap-3.5 px-4 py-4 sm:flex-row sm:items-center sm:gap-4">
+          <div className="flex min-w-0 flex-1 items-center gap-3.5">
+            <AccountAvatar name={a.display_name} size={44} />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <p className="min-w-0 truncate text-[15px] font-semibold text-fg">{a.display_name}</p>
+                <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2 py-px text-2xs font-medium text-ok">
+                  <Cloud className="h-3 w-3" aria-hidden />云同步已开启
+                </span>
+                {st.incoming.length > 0 && (
+                  <span className="rounded-full bg-warn-soft px-2 py-px text-2xs font-medium text-warn">{st.incoming.length} 个待批准</span>
+                )}
+              </div>
+              <p className="mt-0.5 truncate text-2xs text-muted">
+                {[a.contact_email ?? "未设置邮箱", st.members.length ? `${st.members.length} 台设备已加入` : null].filter(Boolean).join(" · ")}
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button type="button" className="btn-outline" onClick={onManageLogin}>
+              <MethodIcons identities={st.identities} />管理登录方式
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>
+              <LogOut className="h-4 w-4" aria-hidden />退出登录
+            </button>
+          </div>
+        </div>
+        <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
+      </section>
     );
   }
-  const a = st.account;
   return (
-    <section id="setting-account-card" tabIndex={-1} className={cx("scroll-mt-6 outline-none", card)} aria-label="账号">
-      <div className="flex items-center gap-3 px-3 py-3.5 sm:px-4">
-        <AccountAvatar name={a.display_name} size={40} />
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-semibold text-fg">{a.display_name}</p>
-          <p className="truncate text-2xs text-muted">{[a.contact_email ?? "未设置邮箱", st.members.length ? `${st.members.length} 台设备已加入` : null].filter(Boolean).join(" · ")}</p>
-        </div>
-        {st.incoming.length > 0 && <span className="shrink-0 rounded-full bg-warn-soft px-2 py-px text-2xs font-medium text-warn">{st.incoming.length} 个待批准</span>}
-        <button className="btn-ghost shrink-0" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>
-          <LogOut className="h-4 w-4" />退出登录
-        </button>
-      </div>
-      <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
-    </section>
+    <>
+      {card}
+      <LoginModal open={loginOpen && !signedIn} onClose={() => setLoginOpen(false)} />
+    </>
   );
 }
 
 // ---------------------------------------------------------------- 访问与安全（折叠收纳，不抢地图焦点）
 
-function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, children }: {
-  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
+function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, openNonce = 0, children }: {
+  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; openNonce?: number; children: ReactNode;
 }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const revealNonce = useSettingsRevealDisclosure(disclosureId);
+  const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (revealNonce > 0) setOpen(true);
   }, [revealNonce]);
+  useEffect(() => {
+    if (!openNonce) return;
+    setOpen(true);
+    const el = rootRef.current;
+    if (el) requestAnimationFrame(() => scrollToSettingsTarget(el));
+  }, [openNonce]);
   const id = useId();
   return (
-    <div id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
+    <div ref={rootRef} id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
       <button
         type="button"
         aria-expanded={open}
@@ -1534,98 +1636,120 @@ function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen,
   );
 }
 
-/** 登录方式：极简三段式（邮箱多地址 / 第三方应用 / 其他设备确认登录） */
-function IdentityRows({ approverCount }: { approverCount: number }) {
+/** 登录方式：每个方式一行，已绑定可解绑，未绑定可绑定——绑定只是给当前账号加登录途径 */
+function IdentityRows({ approverCount, accountName }: { approverCount: number; accountName: string }) {
   const { identities } = useAccount();
   const p = useProviders();
   const [linkEmail, setLinkEmail] = useState(false);
+  const [binding, setBinding] = useState<OAuthId | null>(null);
   const emailIdentities = identities.filter((i) => i.provider === "email");
   const oauthIdentities = identities.filter((i) => i.provider !== "email");
-  const linkedOAuth = new Set(oauthIdentities.map((i) => i.provider));
-  const moreOAuth = p.oauth.filter((id) => !linkedOAuth.has(id));
+  const oauthIds = [...new Set<OAuthId>([...p.oauth, ...oauthIdentities.map((i) => i.provider as OAuthId)])];
   const only = identities.length <= 1;
   const unlink = async (i: CloudIdentity) => {
-    if (!window.confirm(`移除${PROVIDER[i.provider].name}「${i.email ?? i.subject_masked}」？之后不能再用它登录此账号。`)) return;
+    if (!window.confirm(`解绑${PROVIDER[i.provider].name}「${i.email ?? i.subject_masked}」？之后不能再用它登录此账号。`)) return;
     try {
       await unlinkIdentity(i.id);
-      toast("已移除", "ok");
+      toast("已解绑", "ok");
     } catch (e) {
       toast(accountError(e), "error");
     }
   };
+  const bind = async (id: OAuthId) => {
+    setBinding(id);
+    try {
+      await startOAuth(id, "link");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setBinding(null);
+    }
+  };
+  const unlinkBtn = (i: CloudIdentity) => (
+    <button
+      type="button"
+      className="shrink-0 text-2xs text-action"
+      disabled={only}
+      title={only ? "至少保留一种登录方式" : undefined}
+      onClick={() => void unlink(i)}
+    >
+      解绑
+    </button>
+  );
+  const list = "mt-2.5 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel";
   return (
     <>
+      <p className="px-4 py-2.5 text-2xs text-muted">绑定后可用它登录「{accountName}」，不会切换或新建账号。</p>
       <SettingsRow
         title={<span className="inline-flex items-center gap-2"><Mail className="h-4 w-4 text-muted" aria-hidden />邮箱登录</span>}
+        description={emailIdentities.length ? `已绑定 ${emailIdentities.length} 个` : "未绑定"}
         control={
-          p.email ? (
-            linkEmail ? (
-              <button type="button" className="btn-ghost" onClick={() => setLinkEmail(false)}>取消</button>
-            ) : (
-              <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />添加</button>
-            )
+          p.email && !linkEmail ? (
+            <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" aria-hidden />绑定新邮箱</button>
           ) : undefined
         }
       >
         {emailIdentities.length > 0 && (
-          <ul className="mt-2 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel">
+          <ul className={list}>
             {emailIdentities.map((i) => (
-              <li key={i.id} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-                <span className="min-w-0 truncate text-fg">{i.email ?? i.subject_masked}</span>
-                <button
-                  type="button"
-                  className="shrink-0 text-2xs text-action"
-                  disabled={only}
-                  title={only ? "至少保留一种登录方式" : undefined}
-                  onClick={() => void unlink(i)}
-                >
-                  移除
-                </button>
+              <li key={i.id} className="flex items-center gap-3 px-3 py-2 text-xs">
+                <span className="min-w-0 flex-1 truncate text-fg">{i.email ?? i.subject_masked}</span>
+                {unlinkBtn(i)}
               </li>
             ))}
           </ul>
         )}
         {linkEmail && (
-          <div className="mt-2.5 max-w-[360px]">
+          <div className="mt-2.5 max-w-[360px] rounded-lg border border-line/60 bg-panel p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-fg">绑定新邮箱</span>
+              <button type="button" className="text-action" onClick={() => setLinkEmail(false)}>取消</button>
+            </div>
             <EmailOtp
               intent="link"
               existingEmails={emailIdentities.map((i) => i.email).filter((e): e is string => !!e)}
-              onDone={() => { setLinkEmail(false); toast("已添加邮箱", "ok"); }}
+              onDone={() => { setLinkEmail(false); toast("已绑定邮箱", "ok"); }}
             />
           </div>
         )}
       </SettingsRow>
-      {(oauthIdentities.length > 0 || moreOAuth.length > 0) && (
-        <SettingsRow title={<span className="inline-flex items-center gap-2"><Globe className="h-4 w-4 text-muted" aria-hidden />第三方应用登录</span>}>
-          {oauthIdentities.length > 0 && (
-            <ul className="mt-2 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel">
-              {oauthIdentities.map((i) => {
-                const Icon = PROVIDER[i.provider].icon;
-                return (
+      {oauthIds.length > 0 && (
+        <SettingsRow
+          title={<span className="inline-flex items-center gap-2"><Globe className="h-4 w-4 text-muted" aria-hidden />第三方应用登录</span>}
+          description={oauthIdentities.length ? `已绑定 ${oauthIdentities.length} 个` : "未绑定"}
+        >
+          <ul className={list}>
+            {oauthIds.flatMap((id) => {
+              const { name, icon: Icon } = PROVIDER[id];
+              const bound = oauthIdentities.filter((i) => i.provider === id);
+              if (bound.length) {
+                return bound.map((i) => (
                   <li key={i.id} className="flex items-center gap-2.5 px-3 py-2 text-xs">
                     <span className="shrink-0"><Icon /></span>
-                    <span className="font-medium text-fg">{PROVIDER[i.provider].name}</span>
+                    <span className="shrink-0 font-medium text-fg">{name}</span>
                     <span className="min-w-0 flex-1 truncate text-2xs text-muted">{i.email ?? i.subject_masked}</span>
-                    <button
-                      type="button"
-                      className="shrink-0 text-2xs text-action"
-                      disabled={only}
-                      title={only ? "至少保留一种登录方式" : undefined}
-                      onClick={() => void unlink(i)}
-                    >
-                      解绑
-                    </button>
+                    {unlinkBtn(i)}
                   </li>
-                );
-              })}
-            </ul>
-          )}
-          {moreOAuth.length > 0 && (
-            <div className="mt-2.5">
-              <p className="mb-1.5 text-2xs text-muted">添加第三方应用</p>
-              <OAuthButtons ids={moreOAuth} intent="link" />
-            </div>
-          )}
+                ));
+              }
+              if (!p.oauth.includes(id)) return [];
+              return [
+                <li key={id} className="flex items-center gap-2.5 px-3 py-2 text-xs">
+                  <span className="shrink-0 opacity-60"><Icon /></span>
+                  <span className="shrink-0 font-medium text-fg">{name}</span>
+                  <span className="min-w-0 flex-1 text-2xs text-faint">未绑定</span>
+                  <button
+                    type="button"
+                    className="btn-outline h-7 min-h-0 px-2.5 text-2xs"
+                    disabled={!!binding}
+                    onClick={() => void bind(id)}
+                  >
+                    {binding === id ? <Spinner className="h-3 w-3" /> : <Link2 className="h-3 w-3" aria-hidden />}绑定
+                  </button>
+                </li>,
+              ];
+            })}
+          </ul>
         </SettingsRow>
       )}
       <EnvironmentRow
@@ -1643,7 +1767,7 @@ function IdentityRows({ approverCount }: { approverCount: number }) {
   );
 }
 
-function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
+function AccessSecurity({ hasLanServer, loginNonce }: { hasLanServer: boolean; loginNonce: number }) {
   const st = useEnrollState();
   const signedIn = !!st.account;
   const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
@@ -1661,8 +1785,15 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   return (
     <SettingsSection id="setting-access-security" title="访问与安全">
       {signedIn && (
-        <Disclosure targetId="setting-login-methods" disclosureId="login-methods" icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方应用"}>
-          <IdentityRows approverCount={approverCount} />
+        <Disclosure
+          targetId="setting-login-methods"
+          disclosureId="login-methods"
+          openNonce={loginNonce}
+          icon={<KeyRound />}
+          title="登录方式"
+          summary={methods.length ? `已绑定 ${methods.join(" · ")}` : "绑定邮箱或第三方应用"}
+        >
+          <IdentityRows approverCount={approverCount} accountName={st.account!.display_name} />
         </Disclosure>
       )}
       {hasLanServer && (
@@ -1688,6 +1819,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const localIsServer = !controlOnly && !local.isRemoteOnly;
   const [adding, setAdding] = useState(routeId === "add");
   const [lan, setLan] = useState(routeId === "lan");
+  const [loginNonce, setLoginNonce] = useState(0);
   const [routesTargetId, setRoutesTargetId] = useState<string | null>(null);
   useEffect(() => {
     if (routeId === "lan") setLan(true);
@@ -1814,7 +1946,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
 
   return (
     <Page title="环境与账号" wide>
-      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} />
+      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} onManageLogin={() => setLoginNonce((n) => n + 1)} />
       {st.account && <EnrollWait />}
       <SettingsSection id="setting-topology" title="连接拓扑"
         titleAction={roomForMap ? (
@@ -1847,7 +1979,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         )}
       </SettingsSection>
-      <AccessSecurity hasLanServer={hasLanServer} />
+      <AccessSecurity hasLanServer={hasLanServer} loginNonce={loginNonce} />
       <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }}
         localId={info?.device_id} localName={info?.name} localClient={!controlOnly ? local.client : undefined} />
       <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />

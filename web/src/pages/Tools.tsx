@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
-import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
 import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
-import { useChannels, usePlugins } from "../management";
+import { getCachedChannels, invalidateChannelsCache, isChannelsCacheFresh, setCachedChannels, useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceIcon, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 import { QRCode } from "../components/EnrollWait";
@@ -56,9 +57,18 @@ const PLUGINS_SPEC: ResourceSpec<Plugin[]> = {
   load: (conn) => conn.client.plugins(),
 };
 const CHANNELS_SPEC: ResourceSpec<{ accounts: ChannelAccount[]; drivers: ChannelDriver[] }> = {
-  stale: (e) => e.type === "channel",
+  stale: (e) => {
+    if (e.type !== "channel") return false;
+    invalidateChannelsCache();
+    return true;
+  },
   load: async (conn) => {
+    if (isChannelsCacheFresh(conn)) {
+      const cached = getCachedChannels(conn);
+      if (cached?.accounts && cached.drivers) return { accounts: cached.accounts, drivers: cached.drivers };
+    }
     const [accounts, drivers] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
+    setCachedChannels(conn, { accounts, drivers, generation: conn.generation });
     return { accounts, drivers };
   },
 };
@@ -1569,7 +1579,8 @@ function mergeChannelDrivers(driverLists: readonly (readonly ChannelDriver[])[])
 function ChannelsView({ routeId }: { routeId?: string }) {
   const { device, client, conn } = useScope();
   const scopedConns = useScopedOnlineConns();
-  const isMulti = !routeId && scopedConns.length > 1;
+  // 多设备状态不随打开卡片详情翻转：避免点击渠道卡片时重建数据源并闪白重拉
+  const isMulti = scopedConns.length > 1;
   const single = useChannels(undefined, !isMulti);
   const multi = useDeviceResources(isMulti ? scopedConns : NO_CONNS, CHANNELS_SPEC);
   const [q, setQ] = useState("");
@@ -1590,16 +1601,18 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   }, [device, routeId]);
 
   const singleExternalAccounts = single.accounts?.filter((a) => !a.builtin);
-  const current = routeId ? singleExternalAccounts?.find((a) => a.id === routeId) : undefined;
-  if (current) {
-    const driver = single.drivers?.find((d) => d.id === current.driver);
-    return <ChannelAccountDetail key={`${device}:${current.id}`} account={current} driver={driver} reload={single.reload}
-      showLogin={loginId === current.id} onLoginChange={(open) => setLoginId(open ? current.id : null)} />;
-  }
+
+  const multiResolved = isMulti
+    ? multi.sources.map((s) => {
+      const cached = s.data ? undefined : getCachedChannels(s.conn);
+      const data = s.data ?? (cached?.accounts ? { accounts: cached.accounts, drivers: cached.drivers ?? [] } : null);
+      return { ...s, data };
+    })
+    : [];
 
   const scopedItems: ScopedChannelItem[] | undefined = isMulti
-    ? (multi.sources.some((s) => s.data !== null) || multi.sources.every((s) => !s.loading)
-      ? multi.sources.flatMap((s) =>
+    ? (multiResolved.some((s) => s.data !== null) || multiResolved.every((s) => !s.loading)
+      ? multiResolved.flatMap((s) =>
         (s.data?.accounts ?? [])
           .filter((a) => !a.builtin)
           .map((account) => ({ account, conn: s.conn, deviceKey: s.conn.key })),
@@ -1608,13 +1621,13 @@ function ChannelsView({ routeId }: { routeId?: string }) {
     : singleExternalAccounts?.map((account) => ({ account, conn, deviceKey: device }));
 
   const externalDrivers = isMulti
-    ? mergeChannelDrivers(multi.sources.map((s) => s.data?.drivers ?? []))
+    ? mergeChannelDrivers(multiResolved.map((s) => s.data?.drivers ?? []))
     : (single.drivers ?? []).filter((d) => !d.builtin);
   const creatableDrivers = externalDrivers.filter((d) => d.implemented);
   const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
 
   const writableTargets: ChannelTarget[] = isMulti
-    ? multi.sources
+    ? multiResolved
       .filter((s) => s.conn.canOperate && s.data !== null)
       .map((s) => ({
         conn: s.conn,
@@ -1629,12 +1642,35 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   const readOnly = isMulti
     ? !scopedConns.some((c) => c.canOperate)
     : !conn?.canOperate;
-  const failedSources = isMulti ? multi.sources.filter((s) => s.error) : [];
+  const failedSources = isMulti ? multiResolved.filter((s) => s.error) : [];
   const error = isMulti ? "" : single.error;
   const reloadTarget = async (targetConn?: DeviceConn) => {
-    if (isMulti) await multi.reload(targetConn);
-    else await single.reload();
+    if (isMulti) {
+      if (targetConn) invalidateChannelsCache(targetConn);
+      else invalidateChannelsCache();
+      await multi.reload(targetConn);
+    } else {
+      await single.reload();
+    }
   };
+
+  // 当前选中的渠道卡片（在浮起设置卡片弹窗中编辑，不替换背后列表）
+  const activeItem: ScopedChannelItem | undefined = routeId && scopedItems
+    ? (scopedItems.find((item) => item.deviceKey === device && item.account.id === routeId)
+      ?? scopedItems.find((item) => item.account.id === routeId))
+    : undefined;
+  const activeDriver = activeItem
+    ? (isMulti
+      ? multiResolved.find((s) => s.conn.key === activeItem.deviceKey)?.data?.drivers.find((d) => d.id === activeItem.account.driver)
+      : single.drivers?.find((d) => d.id === activeItem.account.driver))
+    : undefined;
+  const closeDetail = useCallback(() => {
+    setLoginId(null);
+    go("channels", undefined, isMulti ? undefined : device);
+  }, [device, isMulti]);
+  const waitingInitial = !isMulti
+    ? single.accounts === undefined || (singleExternalAccounts!.length === 0 && single.drivers === undefined)
+    : !scopedItems;
 
   const keyword = q.trim().toLowerCase();
   const filteredAccounts = scopedItems?.filter(({ account: a, conn: itemConn }) => {
@@ -1702,12 +1738,8 @@ function ChannelsView({ routeId }: { routeId?: string }) {
             <span className="min-w-0 flex-1">{error}</span>
             <button type="button" className="btn-outline" onClick={() => void reloadTarget()}>重试</button>
           </div>
-        ) : !filteredAccounts || !scopedItems ? (
+        ) : waitingInitial || !filteredAccounts || !scopedItems ? (
           <Spinner />
-        ) : routeId ? (
-          <Empty title="未找到渠道账号">
-            <a className="btn-outline" href={href("channels", undefined, device)}>返回渠道</a>
-          </Empty>
         ) : (
           <div className="flex flex-col gap-10">
             {scopedItems.length > 0 && (
@@ -1840,6 +1872,25 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           }}
           reload={reloadTarget}
         />
+      )}
+      {activeItem && (
+        <ChannelAccountDetail
+          key={`${activeItem.deviceKey}:${activeItem.account.id}`}
+          account={activeItem.account}
+          driver={activeDriver}
+          targetConn={activeItem.conn}
+          reload={() => reloadTarget(activeItem.conn)}
+          showLogin={loginId === activeItem.account.id}
+          onLoginChange={(open) => setLoginId(open ? activeItem.account.id : null)}
+          onClose={closeDetail}
+        />
+      )}
+      {routeId && !waitingInitial && scopedItems && !activeItem && (
+        <Modal open onClose={closeDetail} title="未找到渠道账号" width={400}>
+          <Empty title="该渠道账号可能已被删除或位于其他设备">
+            <button type="button" className="btn-outline mt-1" onClick={closeDetail}>返回渠道</button>
+          </Empty>
+        </Modal>
       )}
       {remove && (remove.conn ?? conn)?.canOperate && (
         <DeleteChannelModal
@@ -2751,17 +2802,25 @@ function AddChannelModal({
 function ChannelAccountDetail({
   account,
   driver,
+  targetConn,
   reload,
   showLogin,
   onLoginChange,
+  onClose,
 }: {
   account: ChannelAccount;
   driver?: ChannelDriver;
+  targetConn?: DeviceConn;
   reload: () => Promise<void>;
   showLogin: boolean;
   onLoginChange: (open: boolean) => void;
+  onClose: () => void;
 }) {
-  const { device, client, conn } = useScope();
+  const scope = useScope();
+  const conn = targetConn ?? scope.conn;
+  const client = targetConn?.client ?? scope.client;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   const multiServer = useConnections().filter((c) => c.enabled && c.status.phase === "online").length > 1;
   const readOnly = !conn?.canOperate;
   const [name, setName] = useState(account.name);
@@ -2944,58 +3003,102 @@ function ChannelAccountDetail({
 
   const setField = (k: string, v: unknown) => setFields((prev) => ({ ...prev, [k]: v }));
 
-  return (
-    <div className="h-full overflow-y-auto">
-      <div className="page-content settings-form">
-        <div className="flex flex-col gap-4">
-          <a className="btn-ghost -ml-2.5 self-start" href={href("channels", undefined, device)}>
-            <ArrowLeft className="h-4 w-4" />
-            渠道
-          </a>
-          <header className="flex flex-wrap items-center gap-x-4 gap-y-3">
-            <ChannelMark id={account.driver} type={account.channel_type} icon={account.icon || driver?.icon} size={40} muted={!account.enabled} />
-            <div className="min-w-0 flex-1">
-              <h1 className="break-words text-[22px] font-semibold leading-7 tracking-tight">{account.name}</h1>
-              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
-                <span>{account.driver_name}</span>
-                <span className="font-mono text-faint" translate="no">{account.id}</span>
-                {multiServer && conn && <><span className="text-line" aria-hidden>|</span><DeviceBadge name={conn.name} platform={conn.platform} /></>}
-                <span className="text-line" aria-hidden>|</span>
-                <ChannelStatusBadge status={account.status} />
-                {summary && !account.builtin && <span className="font-mono text-faint" translate="no">{summary}</span>}
-              </div>
-            </div>
-            {account.builtin ? (
-              <span className="text-2xs text-faint">内置常驻</span>
-            ) : readOnly ? (
-              <ReadOnlyBadge />
-            ) : (
-              <div className="flex flex-wrap items-center gap-2">
-                {account.capabilities.qr_login && account.enabled && (
-                  <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
-                    {wechatHomeBridge ? <Laptop className="h-3.5 w-3.5" /> : <QrCode className="h-3.5 w-3.5" />}
-                    {wechatHomeBridge ? "连接电脑" : "扫码登录"}
-                  </button>
-                )}
-                {!account.managed_instance && !ownedProfile && !wechatHomeBridge && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
-                  <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
-                    <LogOut className="h-3.5 w-3.5" />
-                    退出登录
-                  </button>
-                )}
-                {!wechatHomeBridge && (
-                  <button type="button" className="btn-outline" disabled={actionBusy || !account.enabled} onClick={() => runAction("reconnect")}>
-                    <RefreshCw className={cx("h-3.5 w-3.5", actionBusy && "animate-spin")} />
-                    重连
-                  </button>
-                )}
-                <ChannelStateButton account={account} disabled={actionBusy}
-                  onClick={() => void runAction(account.enabled ? "disable" : "enable")} />
-              </div>
-            )}
-          </header>
+  const requestClose = useCallback(() => {
+    if (dirty && !window.confirm("当前渠道设置还有未保存的更改，确认关闭？")) return;
+    onClose();
+  }, [dirty, onClose]);
 
-          {account.error && <div className="channel-alert" role="alert">{account.error}</div>}
+  const closeRef = useRef(requestClose);
+  closeRef.current = requestClose;
+  useEffect(() => {
+    const panel = dialogRef.current;
+    if (!panel) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!panel.contains(previous)) panel.focus({ preventScroll: true });
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key !== "Escape" || event.defaultPrevented) return;
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== panel) return;
+      if (document.activeElement?.closest('[role="menu"], [role="listbox"]')) return;
+      event.preventDefault();
+      closeRef.current();
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("keydown", handleKey);
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
+  return (
+    <>
+      {createPortal(
+        <div
+          className="dialog-overlay"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) requestClose();
+          }}
+        >
+          <div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            data-channel-detail-modal="true"
+            tabIndex={-1}
+            className="anim-in flex max-h-[min(86vh,780px)] w-full max-w-[740px] flex-col overflow-hidden rounded-2xl border border-line/80 bg-panel text-fg shadow-[0_24px_64px_-20px_rgb(0_0_0/0.28)] outline-none dark:shadow-[0_28px_72px_-16px_rgb(0_0_0/0.72)]"
+          >
+            <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line px-5 py-3.5">
+              <ChannelMark id={account.driver} type={account.channel_type} icon={account.icon || driver?.icon} size={36} muted={!account.enabled} />
+              <div className="min-w-0 flex-1">
+                <h2 id={titleId} className="break-words text-[16px] font-semibold leading-6 tracking-tight">{account.name}</h2>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted">
+                  <span>{account.driver_name}</span>
+                  <span className="font-mono text-faint" translate="no">{account.id}</span>
+                  {multiServer && conn && <><span className="text-line" aria-hidden>|</span><DeviceBadge name={conn.name} platform={conn.platform} /></>}
+                  <span className="text-line" aria-hidden>|</span>
+                  <ChannelStatusBadge status={account.status} />
+                  {summary && !account.builtin && <span className="font-mono text-faint" translate="no">{summary}</span>}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {account.builtin ? (
+                  <span className="text-2xs text-faint">内置常驻</span>
+                ) : readOnly ? (
+                  <ReadOnlyBadge />
+                ) : (
+                  <>
+                    {account.capabilities.qr_login && account.enabled && (
+                      <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
+                        {wechatHomeBridge ? <Laptop className="h-3.5 w-3.5" /> : <QrCode className="h-3.5 w-3.5" />}
+                        {wechatHomeBridge ? "连接电脑" : "扫码登录"}
+                      </button>
+                    )}
+                    {!account.managed_instance && !ownedProfile && !wechatHomeBridge && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                      <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
+                        <LogOut className="h-3.5 w-3.5" />
+                        退出登录
+                      </button>
+                    )}
+                    {!wechatHomeBridge && (
+                      <button type="button" className="btn-outline" disabled={actionBusy || !account.enabled} onClick={() => runAction("reconnect")}>
+                        <RefreshCw className={cx("h-3.5 w-3.5", actionBusy && "animate-spin")} />
+                        重连
+                      </button>
+                    )}
+                    <ChannelStateButton account={account} disabled={actionBusy}
+                      onClick={() => void runAction(account.enabled ? "disable" : "enable")} />
+                  </>
+                )}
+                <button type="button" className="icon-btn ml-0.5 h-8 w-8 shrink-0" onClick={requestClose} aria-label="关闭渠道设置" title="关闭 (Esc)">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </header>
+
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5">
+              <div className="settings-form flex flex-col gap-5">
+                {account.error && <div className="channel-alert" role="alert">{account.error}</div>}
 
           {wechatHomeBridge && (
             <div className="rounded-lg border border-line bg-sunken p-4">
@@ -3129,7 +3232,6 @@ function ChannelAccountDetail({
               </button>
             </div>
           )}
-        </div>
 
         {!account.builtin && (
           <section>
@@ -3193,16 +3295,21 @@ function ChannelAccountDetail({
             <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除账号</button>
           </section>
         )}
-      </div>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
 
       {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)} reload={reload}
         cancelInstall={account.managed_instance || pendingOwnedFeishu ? () => { onLoginChange(false); setRemove(true); } : undefined}
         cancelLabel={pendingOwnedFeishu ? "取消配置" : "取消安装"} />}
-      {remove && !readOnly && <DeleteChannelModal account={account} onClose={() => setRemove(false)} onDeleted={async () => {
-        go("channels", undefined, device);
+      {remove && !readOnly && <DeleteChannelModal account={account} targetConn={conn} onClose={() => setRemove(false)} onDeleted={async () => {
+        onClose();
         await reload();
       }} />}
-    </div>
+    </>
   );
 }
 
