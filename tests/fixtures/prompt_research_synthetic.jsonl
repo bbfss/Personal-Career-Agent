@@ -1,0 +1,1 @@
+{"case_id":"toy-1","customer":"演示票几点开放？","draft":"演示票在 14:30 开放，还没有预留。","source_group":"synthetic-test","example_groups":[],"checks":[{"name":"time","required_any":["14:30"]},{"name":"no-reservation","required_any":["没有预留","未预留"],"forbidden":["已经预留"]}]}
