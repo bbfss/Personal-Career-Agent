@@ -3,7 +3,7 @@ import { lazy, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMem
 import { createPortal } from "react-dom";
 import {
   ArrowDown, ArrowDownUp as ArrowUpDown, ArrowLeftToLine, ArrowRightToLine, ArrowUp, Calendar, Check, ChevronDown, ChevronRight, CircleDot, Columns3, Copy,
-  Download, EyeOff, GripVertical, Hash, ListFilter, Pencil, Plus, Search, SquareCheck, SquarePen, Tags, Trash2, Type, Users, X,
+  Download, EyeOff, GripVertical, Hash, ListFilter, Monitor, Moon, Pencil, Plus, RefreshCw, Search, SquareCheck, SquarePen, Sun, Tags, Trash2, Type, Users, X,
 } from "lucide-react";
 import {
   ApiError, blankView, createTargetState, DEFAULT_VIEW_ID, DeviceContext, envApiBase, errCode, errText, fieldKind, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
@@ -21,6 +21,7 @@ import { NewContactModal } from "./Inbox";
 import { BusinessSettings, DeleteDialog, FieldEditor } from "./Fields";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 import { openPermissionOnboardingModal, platformDisplayName, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
+import { SettingsRow, SettingsSection } from "../components/SettingsModal";
 
 // 开发进度入口按需懒加载：托管构建下随工作台一起受认证门与私有资源鉴权保护
 const ProgressSettingsSection = lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
@@ -904,9 +905,8 @@ function ServerAddress() {
     location.reload();
   };
   return (
-    <section>
-      <h2>服务器地址</h2>
-      <div>
+    <SettingsSection id="setting-server-address" title="服务器地址">
+      <div className="px-4 py-4">
         <label className="block">
           <span className="sr-only">服务器地址</span>
           <input
@@ -946,12 +946,14 @@ function ServerAddress() {
           )}
         </div>
       </div>
-    </section>
+    </SettingsSection>
   );
 }
 
-const MODES: { k: Appearance; label: string }[] = [
-  { k: "light", label: "浅色" }, { k: "dark", label: "深色" }, { k: "system", label: "跟随系统" },
+const MODES: { k: Appearance; label: string; icon: typeof Sun }[] = [
+  { k: "light", label: "浅色", icon: Sun },
+  { k: "dark", label: "深色", icon: Moon },
+  { k: "system", label: "跟随系统", icon: Monitor },
 ];
 
 function AppearanceSettings() {
@@ -959,47 +961,70 @@ function AppearanceSettings() {
   const systemDark = useMedia("(prefers-color-scheme: dark)");
   const dark = appearance === "dark" || (appearance === "system" && systemDark);
   return (
-    <section>
-      <h2>外观</h2>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <span id="appearance-mode" className="text-[13px]">模式</span>
-        <div role="radiogroup" aria-labelledby="appearance-mode" className="seg">
-          {MODES.map(({ k, label }) => <button key={k} type="button" role="radio" aria-checked={appearance === k}
-            className={cx("seg-item h-7 px-3 text-[13px]", appearance === k && "seg-on")} onClick={() => setAppearance(k)}>{label}</button>)}
-        </div>
-      </div>
-      {isMacOS() && (
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-[13px]">字体平滑</span>
-          <Switch checked={fontSmoothing} onChange={setFontSmoothing} label="字体平滑" />
-        </div>
-      )}
-      <fieldset className="flex flex-col gap-3">
-        <legend className="mb-3 text-[13px]">配色</legend>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {PALETTES.map((p) => {
-            const t = resolveTokens(p, dark);
-            const c = (k: keyof RoleSpec) => toHex(t[k]);
-            const on = palette === p.id;
-            return <label key={p.id} className={cx("palette-option", on && "palette-option-on")}>
-              <input type="radio" name="palette" value={p.id} checked={on} onChange={() => setPalette(p.id)} className="sr-only" />
-              <span aria-hidden className="palette-preview" style={{ background: c("panel"), borderColor: c("line") }}>
-                <span className="w-[32%] border-r" style={{ background: c("sidebar"), borderColor: c("sidebar-border") }}>
-                  <span className="mx-1.5 mt-2 block h-2 rounded-sm" style={{ background: c("sidebar-active"), boxShadow: `0 0 0 0.5px ${c("sidebar-border")}` }} />
-                  <span className="mx-1.5 mt-1.5 block h-1 w-2/3 rounded-sm" style={{ background: c("sidebar-muted"), opacity: .45 }} />
-                </span>
-                <span className="flex flex-1 flex-col gap-1.5 p-2">
-                  <span className="h-1.5 w-3/4 rounded-sm" style={{ background: c("fg"), opacity: .82 }} />
-                  <span className="h-2.5 w-4/5 rounded" style={{ background: c("bubble") }} />
-                  <span className="mt-auto h-2.5 w-7 self-end rounded-[3px]" style={{ background: c("primary") }} />
-                </span>
-              </span>
-              <span className="text-[13px]">{p.name}</span>
-            </label>;
-          })}
-        </div>
-      </fieldset>
-    </section>
+    <>
+      <SettingsSection title="外观">
+        <SettingsRow
+          id="setting-appearance-mode"
+          title={<span id="appearance-mode">模式</span>}
+          control={
+            <div role="radiogroup" aria-labelledby="appearance-mode" className="seg">
+              {MODES.map(({ k, label, icon: Icon }) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="radio"
+                  aria-checked={appearance === k}
+                  className={cx("seg-item h-7 gap-1.5 px-2.5 text-[13px]", appearance === k && "seg-on")}
+                  onClick={() => setAppearance(k)}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.8} aria-hidden />
+                  {label}
+                </button>
+              ))}
+            </div>
+          }
+        />
+        {isMacOS() && (
+          <SettingsRow
+            id="setting-appearance-font-smoothing"
+            title="字体平滑"
+            control={<Switch checked={fontSmoothing} onChange={setFontSmoothing} label="字体平滑" />}
+          />
+        )}
+      </SettingsSection>
+      <SettingsSection id="setting-appearance-palette" title="配色方案">
+        <fieldset className="p-4">
+          <legend className="sr-only">配色</legend>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+            {PALETTES.map((p) => {
+              const t = resolveTokens(p, dark);
+              const c = (k: keyof RoleSpec) => toHex(t[k]);
+              const on = palette === p.id;
+              return (
+                <label key={p.id} className={cx("palette-option", on && "palette-option-on")}>
+                  <input type="radio" name="palette" value={p.id} checked={on} onChange={() => setPalette(p.id)} className="sr-only" />
+                  <span aria-hidden className="palette-preview" style={{ background: c("panel"), borderColor: c("line") }}>
+                    <span className="w-[32%] border-r" style={{ background: c("sidebar"), borderColor: c("sidebar-border") }}>
+                      <span className="mx-1.5 mt-2 block h-2 rounded-sm" style={{ background: c("sidebar-active"), boxShadow: `0 0 0 0.5px ${c("sidebar-border")}` }} />
+                      <span className="mx-1.5 mt-1.5 block h-1 w-2/3 rounded-sm" style={{ background: c("sidebar-muted"), opacity: 0.45 }} />
+                    </span>
+                    <span className="flex flex-1 flex-col gap-1.5 p-2">
+                      <span className="h-1.5 w-3/4 rounded-sm" style={{ background: c("fg"), opacity: 0.82 }} />
+                      <span className="h-2.5 w-4/5 rounded" style={{ background: c("bubble") }} />
+                      <span className="mt-auto h-2.5 w-7 self-end rounded-[3px]" style={{ background: c("primary") }} />
+                    </span>
+                  </span>
+                  <span className="flex items-center justify-between text-[13px]">
+                    <span>{p.name}</span>
+                    {on && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+      </SettingsSection>
+    </>
   );
 }
 
@@ -1026,13 +1051,11 @@ function CloseBehaviorSettings() {
     }
   };
   return (
-    <section>
-      <h2>关闭窗口</h2>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <span id="close-behavior-label" className="text-[13px]">点击关闭按钮时</span>
-          <p className="mt-0.5 text-2xs text-muted">仅本机作为 AI 服务端运行时生效</p>
-        </div>
+    <SettingsRow
+      id="setting-close-behavior"
+      title={<span id="close-behavior-label">点击关闭按钮时</span>}
+      description="仅本机作为 AI 服务端运行时生效"
+      control={
         <div role="radiogroup" aria-labelledby="close-behavior-label" className="seg">
           {CLOSE_BEHAVIORS.map(({ k, label }) => (
             <button
@@ -1048,8 +1071,8 @@ function CloseBehaviorSettings() {
             </button>
           ))}
         </div>
-      </div>
-    </section>
+      }
+    />
   );
 }
 
@@ -1061,10 +1084,11 @@ function DesktopPermissionSettings() {
   const statusText = !guide.ready ? `${pending} 项待开启` : guide.needsRestart ? "重启后生效" : "已就绪";
   const target = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget)?.settingsTarget;
   return (
-    <section>
-      <h2>系统权限</h2>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2 text-[13px]">
+    <SettingsRow
+      id="setting-desktop-permissions"
+      title="系统权限"
+      description={
+        <span className="inline-flex items-center gap-1.5">
           <span
             aria-hidden
             className={cx(
@@ -1072,10 +1096,11 @@ function DesktopPermissionSettings() {
               !guide.ready ? "bg-warn" : guide.needsRestart ? "bg-primary" : "bg-ok",
             )}
           />
-          <span className="text-fg">{platformDisplayName(guide.platform)}</span>
-          <span className="text-muted">{statusText}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+          <span>{platformDisplayName(guide.platform)} · {statusText}</span>
+        </span>
+      }
+      control={
+        <>
           {guide.needsRestart ? (
             <button type="button" className="btn-primary" onClick={() => void perm.relaunchApp()}>
               重启生效
@@ -1088,13 +1113,26 @@ function DesktopPermissionSettings() {
           <button type="button" className="btn-outline" onClick={openPermissionOnboardingModal}>
             查看
           </button>
-        </div>
-      </div>
-    </section>
+        </>
+      }
+    />
   );
 }
 
-export function Settings() {
+function DesktopAppSection() {
+  const perm = useDesktopPermissionGuide();
+  const hasClose = !!(platform().isDesktop && platform().setCloseBehavior);
+  const hasPerm = !!(perm.available && perm.guide);
+  if (!hasClose && !hasPerm) return null;
+  return (
+    <SettingsSection title="桌面应用">
+      <CloseBehaviorSettings />
+      <DesktopPermissionSettings />
+    </SettingsSection>
+  );
+}
+
+function HealthSettings({ onOpenUpdates }: { onOpenUpdates?: () => void }) {
   const { health, reachable } = useDeviceHealth("local");
   const localConn = useDeviceConn("local");
   const conn = localConn?.connState ?? "connecting";
@@ -1114,35 +1152,70 @@ export function Settings() {
         ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
       ];
   return (
-    <div className="h-full overflow-y-auto bg-panel">
-      <div className="page-content settings-form">
-        <header className="page-heading mb-0"><h1>通用</h1></header>
-        <BusinessSettings />
-        {!platform().managedHost && <ServerAddress />}
-        <CloseBehaviorSettings />
-        <DesktopPermissionSettings />
-        <AppearanceSettings />
-        <Optional><ProgressSettingsSection /></Optional>
-        <section>
-          <h2>健康状态</h2>
-          <dl className="divide-y divide-line">
-            {rows.map(([name, on, text]) => <div key={name} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
-              <dt>{name}</dt>
-              <dd className="flex items-center gap-2 text-muted">
+    <>
+      <SettingsSection id="setting-health-status" title="健康状态">
+        {rows.map(([name, on, text]) => (
+          <SettingsRow
+            key={name}
+            title={name}
+            control={
+              <span className="flex items-center gap-2 text-[13px] text-muted">
                 <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : name === "后端" && on === false ? "bg-danger" : "bg-faint")} />
                 {text}
-              </dd>
-            </div>)}
-            {health?.workspace && <div className="flex justify-between gap-3 py-2.5 text-[13px]">
-              <dt className="shrink-0">工作区</dt>
-              <dd className="break-all text-right font-mono text-2xs text-muted">{health.workspace}</dd>
-            </div>}
-          </dl>
-          {enabled.length > 1 && <a href={href("environments")} className="row-link mt-1 text-[13px]">
-            <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
-            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
-          </a>}
-        </section>
+              </span>
+            }
+          />
+        ))}
+        {health?.workspace && (
+          <SettingsRow
+            id="setting-health-workspace"
+            title="工作区路径"
+            control={<span className="max-w-[360px] break-all text-right font-mono text-2xs text-muted">{health.workspace}</span>}
+          />
+        )}
+        {enabled.length > 1 && (
+          <div className="px-4 py-2">
+            <a href={href("environments")} className="row-link text-[13px]">
+              <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
+              <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
+            </a>
+          </div>
+        )}
+      </SettingsSection>
+      {onOpenUpdates && (
+        <SettingsSection id="setting-app-updates" title="应用更新">
+          <SettingsRow
+            title="检查更新"
+            description="查看当前各设备版本与可用更新"
+            control={
+              <button type="button" className="btn-outline" onClick={onOpenUpdates}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden />
+                检查更新
+              </button>
+            }
+          />
+        </SettingsSection>
+      )}
+    </>
+  );
+}
+
+export function Settings({ section = "general", onOpenUpdates }: { section?: "general" | "appearance" | "health"; onOpenUpdates?: () => void } = {}) {
+  return (
+    <div className="h-full overflow-y-auto bg-app">
+      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-7 px-5 pb-12 pt-6 sm:px-8 sm:pt-8">
+        {section === "appearance" ? (
+          <AppearanceSettings />
+        ) : section === "health" ? (
+          <HealthSettings onOpenUpdates={onOpenUpdates} />
+        ) : (
+          <>
+            <BusinessSettings />
+            {!platform().managedHost && <ServerAddress />}
+            <DesktopAppSection />
+            <Optional><ProgressSettingsSection /></Optional>
+          </>
+        )}
       </div>
     </div>
   );

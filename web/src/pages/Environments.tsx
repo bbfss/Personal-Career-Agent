@@ -19,46 +19,11 @@ import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select,
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
 import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
+import { SettingsRow, SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
+
+export { SettingsRow, SettingsSection };
 
 export const CONTROL_URL = "https://serviceagent.bbfss.net";
-
-// ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
-
-export function SettingsSection({ title, titleAction, headerAction, children }: {
-  title: string; titleAction?: ReactNode; headerAction?: ReactNode; children: ReactNode;
-}) {
-  return (
-    <section className="space-y-2.5">
-      <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 sm:px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="text-base font-semibold text-fg">{title}</h2>
-          {titleAction}
-        </div>
-        {headerAction}
-      </div>
-      <div className="overflow-visible rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)] [&>*+*]:border-t [&>*+*]:border-line/50">
-        {children}
-      </div>
-    </section>
-  );
-}
-
-export function SettingsRow({ title, description, control, children }: {
-  title: ReactNode; description?: ReactNode; control?: ReactNode; children?: ReactNode;
-}) {
-  return (
-    <div className="px-3 py-3 sm:px-4">
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-fg">{title}</p>
-          {description && <div className="mt-0.5 text-2xs text-muted">{description}</div>}
-        </div>
-        {control && <div className="flex shrink-0 items-center gap-2">{control}</div>}
-      </div>
-      {children}
-    </div>
-  );
-}
 
 export type StatusDot = "online" | "offline" | "connecting";
 
@@ -1467,6 +1432,7 @@ function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolea
   );
   return (
     <SettingsRow
+      id="setting-desktop-role"
       title="本机角色"
       description={desc}
       control={
@@ -1501,7 +1467,7 @@ function AccountHeader({ hasOtherOnlineServer, onLan }: { hasOtherOnlineServer: 
   const card = "overflow-visible rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)] [&>*+*]:border-t [&>*+*]:border-line/50";
   if (!st.account) {
     return (
-      <SettingsSection title="登录账号">
+      <SettingsSection id="setting-account-card" title="登录账号">
         <div className="flex flex-col gap-3 px-3 py-4 sm:px-4">
           <p className="text-2xs text-muted">登录后，同一账号下的电脑、服务器与手机自动互相发现并连接。</p>
           <div className="max-w-[380px] space-y-3"><LoginForm /></div>
@@ -1515,7 +1481,7 @@ function AccountHeader({ hasOtherOnlineServer, onLan }: { hasOtherOnlineServer: 
   }
   const a = st.account;
   return (
-    <section className={card} aria-label="账号">
+    <section id="setting-account-card" tabIndex={-1} className={cx("scroll-mt-6 outline-none", card)} aria-label="账号">
       <div className="flex items-center gap-3 px-3 py-3.5 sm:px-4">
         <AccountAvatar name={a.display_name} size={40} />
         <div className="min-w-0 flex-1">
@@ -1534,13 +1500,17 @@ function AccountHeader({ hasOtherOnlineServer, onLan }: { hasOtherOnlineServer: 
 
 // ---------------------------------------------------------------- 访问与安全（折叠收纳，不抢地图焦点）
 
-function Disclosure({ icon, title, summary, defaultOpen, children }: {
-  icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
+function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, children }: {
+  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState(!!defaultOpen);
+  const revealNonce = useSettingsRevealDisclosure(disclosureId);
+  useEffect(() => {
+    if (revealNonce > 0) setOpen(true);
+  }, [revealNonce]);
   const id = useId();
   return (
-    <div>
+    <div id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
       <button
         type="button"
         aria-expanded={open}
@@ -1689,19 +1659,19 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   ];
   if (!signedIn && !hasLanServer) return null;
   return (
-    <SettingsSection title="访问与安全">
+    <SettingsSection id="setting-access-security" title="访问与安全">
       {signedIn && (
-        <Disclosure icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方应用"}>
+        <Disclosure targetId="setting-login-methods" disclosureId="login-methods" icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方应用"}>
           <IdentityRows approverCount={approverCount} />
         </Disclosure>
       )}
       {hasLanServer && (
-        <Disclosure icon={<Wifi />} title="局域网与直连访问" summary="局域网、Tailscale、自定义直连地址与临时配对" defaultOpen={!signedIn}>
+        <Disclosure targetId="setting-lan-access" disclosureId="lan-access" icon={<Wifi />} title="局域网与直连访问" summary="局域网、Tailscale、自定义直连地址与临时配对" defaultOpen={!signedIn}>
           <LanSharingSection inline />
         </Disclosure>
       )}
       {signedIn && (
-        <Disclosure icon={<Terminal />} title="绑定无界面服务器（VPS）" summary="输入服务器设备码，或生成一键接入命令">
+        <Disclosure targetId="setting-vps-bind" disclosureId="vps-bind" icon={<Terminal />} title="绑定无界面服务器（VPS）" summary="输入服务器设备码，或生成一键接入命令">
           <VpsBind />
         </Disclosure>
       )}
@@ -1846,7 +1816,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
     <Page title="环境与账号" wide>
       <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} />
       {st.account && <EnrollWait />}
-      <SettingsSection title="连接拓扑"
+      <SettingsSection id="setting-topology" title="连接拓扑"
         titleAction={roomForMap ? (
           <div className="seg" role="group" aria-label="显示方式">
             {(["map", "list"] as const).map((v) => <button key={v} className={cx("seg-item", view === v && "seg-on")} aria-pressed={view === v} onClick={() => pick(v)}>{v === "map" ? "地图" : "列表"}</button>)}
@@ -2125,6 +2095,7 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
           control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
         {ts?.installed && (
           <SettingsRow
+            id="setting-tailscale"
             title="Tailscale HTTPS"
             description={
               ts.serve_active && ts.serve_url
@@ -2147,6 +2118,7 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
           />
         )}
         <SettingsRow
+          id="setting-direct-urls"
           title="自定义直连地址"
           description="反代域名、公网 HTTPS 或 VPN 直连地址；同账号设备将优先直连，失败自动回退云中继"
         >
@@ -2177,7 +2149,7 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
           </form>
         </SettingsRow>
         {sshTunnels.length > 0 && (
-          <>
+          <div id="setting-ssh-tunnels" tabIndex={-1} className="scroll-mt-6 outline-none">
             <div className="bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">SSH 隧道</div>
             {sshTunnels.map((t) => (
               <EnvironmentRow key={t.id} icon={<Terminal />} dot={t.status === "running" ? "online" : "offline"}
@@ -2185,7 +2157,7 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
                 <button type="button" className="text-action text-danger" onClick={() => void stopSsh(t)}>断开</button>
               </EnvironmentRow>
             ))}
-          </>
+          </div>
         )}
         {canPair && (
           <PairingPanel key={conn.key} client={client} network={network!} base={base} readOnly={readOnly} />

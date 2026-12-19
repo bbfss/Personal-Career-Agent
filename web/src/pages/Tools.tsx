@@ -245,10 +245,10 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
   };
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="page-content page-wide">
+    <div className="h-full overflow-y-auto bg-app">
+      <div id={section === "mcp" ? "setting-mcp" : "setting-plugins"} tabIndex={-1} className="page-content page-wide pt-6 outline-none sm:pt-8">
         <header className="page-heading">
-          <h1>{meta.title}</h1>
+          <h1 className="text-[20px] font-semibold tracking-tight">{meta.title}</h1>
           <div className="flex items-center gap-2">
             {readOnly ? <ReadOnlyBadge /> : section === "mcp" && (
               <button type="button" className="btn-primary" onClick={() => setAdd(true)}>
@@ -1666,10 +1666,10 @@ function ChannelsView({ routeId }: { routeId?: string }) {
     ?? device;
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="page-content channel-page">
+    <div className="h-full overflow-y-auto bg-app">
+      <div className="page-content channel-page pt-6 sm:pt-8">
         <header className="page-heading">
-          <h1>渠道</h1>
+          <h1 className="text-[20px] font-semibold tracking-tight">渠道</h1>
           <div className="flex items-center gap-2">
             {readOnly ? (!isMulti ? conn?.status.phase === "online" && <ReadOnlyBadge /> : <ReadOnlyBadge />) : (
               <button

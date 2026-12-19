@@ -8,6 +8,7 @@ import {
 import appSource from "../../App.tsx?raw";
 import accountSource from "../../pages/Account.tsx?raw";
 import environmentsSource from "../../pages/Environments.tsx?raw";
+import settingsModalSource from "../../components/SettingsModal.tsx?raw";
 
 const ep = (o: Partial<CloudEndpoint> & Pick<CloudEndpoint, "key_fp" | "public_key" | "role">): CloudEndpoint => ({
   device_id: null, kind: o.role === "lan_guest" ? "lan_guest" : "client", name: o.key_fp, reported_name: null, custom_name: null, name_rev: 0,
@@ -150,9 +151,9 @@ describe("bidirectional focus", () => {
 
 describe("merged environments & account page", () => {
   it("shows one settings tab for both routes", () => {
-    expect(appSource).toContain('{ page: "environments", label: "环境与账号"');
-    expect(appSource).not.toMatch(/\{ page: "account", label:/);
-    expect(appSource).toContain('(dest === "environments" && page === "account")');
+    expect(settingsModalSource).toContain('page: "environments", label: "环境与账号"');
+    expect(settingsModalSource).not.toMatch(/page: "account", label:/);
+    expect(settingsModalSource).toContain('route.page === "account" || route.page === "environments"');
     expect(appSource).toMatch(/route\.page === "account" && <Account \/>/);
   });
 

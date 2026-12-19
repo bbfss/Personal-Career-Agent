@@ -8,6 +8,7 @@ import {
   type OptionRow, type OptionTone, type WorkspaceInfo,
 } from "../core";
 import { cx, DeviceBadge, Empty, FieldInput, Modal, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard } from "../ui";
+import { SettingsSection } from "../components/SettingsModal";
 import { Field, FormRow } from "./Inbox";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -44,18 +45,17 @@ export function BusinessSettings() {
   const targets = scopedConns.length ? scopedConns : routeConn ? [routeConn] : [];
   const isMulti = targets.length > 1;
   return (
-    <section>
-      <h2>业务信息</h2>
+    <SettingsSection id="setting-business-info" title="业务信息">
       {!targets.length ? (
-        <LoadState status="offline" error={null} what="业务信息" onRetry={() => {}} />
-      ) : (
-        <div className={cx("flex flex-col", isMulti && "gap-4")}>
-          {targets.map((c) => (
-            <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
-          ))}
+        <div className="px-4 py-6">
+          <LoadState status="offline" error={null} what="业务信息" onRetry={() => {}} />
         </div>
+      ) : (
+        targets.map((c) => (
+          <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
+        ))
       )}
-    </section>
+    </SettingsSection>
   );
 }
 
@@ -63,22 +63,26 @@ function WorkspaceServerSection({ conn, showDevice }: { conn: DeviceConn; showDe
   const view = useWorkspace(conn.key);
   const readOnly = !conn.canOperate;
   return (
-    <div className={cx("flex flex-col gap-5", showDevice && "rounded-xl border border-line bg-panel p-5")}>
-      {(showDevice || (view.info && (view.legacy || readOnly))) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {showDevice ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <span />}
-          {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
-        </div>
-      )}
-      {view.info ? <>
-        {view.error && <LoadState status="error" error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
-        {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
-        <dl className="divide-y divide-line text-[13px]">
-            {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
-              <div key={k} className="flex items-center justify-between gap-3 py-2.5"><dt>{k}</dt><dd className="text-muted">{v}</dd></div>
-            ))}
+    <div className="divide-y divide-line/55">
+      <div className="flex flex-col gap-4 px-4 py-4">
+        {(showDevice || (view.info && (view.legacy || readOnly))) && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {showDevice ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <span />}
+            {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
+          </div>
+        )}
+        {view.info ? <>
+          {view.error && <LoadState status="error" error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+          {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
+        </> : <LoadState status={view.status} error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+      </div>
+      {view.info && (
+        <dl id="setting-workspace-modules" tabIndex={-1} className="scroll-mt-6 divide-y divide-line/55 text-[13px] outline-none">
+          {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
+            <div key={k} className="flex items-center justify-between gap-3 px-4 py-3"><dt className="font-medium text-fg">{k}</dt><dd className="text-muted">{v}</dd></div>
+          ))}
         </dl>
-      </> : <LoadState status={view.status} error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+      )}
     </div>
   );
 }
@@ -128,14 +132,18 @@ function WorkspaceForm({ conn, info, readOnly }: { conn: DeviceConn; info: Works
           <p className="mt-1 break-words">{info.name || "未命名"}</p>
           {info.description && <p className="mt-0.5 break-words text-muted">{info.description}</p>}
         </StaleNotice>}
-        <FormRow label="名称" hint={counter(draft.name.length, NAME_MAX)}>
-          <input className="input" name="workspace-name" aria-label="名称" autoComplete="off" maxLength={NAME_MAX} value={draft.name}
-            onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-        </FormRow>
-        <FormRow label="业务说明" hint={counter(draft.description.length, DESCRIPTION_MAX)}>
-          <textarea className="input h-24 resize-none py-2" name="workspace-description" aria-label="业务说明" maxLength={DESCRIPTION_MAX} value={draft.description}
-            onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
-        </FormRow>
+        <div id="setting-workspace-name" tabIndex={-1} className="scroll-mt-6 outline-none">
+          <FormRow label="名称" hint={counter(draft.name.length, NAME_MAX)}>
+            <input className="input" name="workspace-name" aria-label="名称" autoComplete="off" maxLength={NAME_MAX} value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+          </FormRow>
+        </div>
+        <div id="setting-workspace-description" tabIndex={-1} className="scroll-mt-6 outline-none">
+          <FormRow label="业务说明" hint={counter(draft.description.length, DESCRIPTION_MAX)}>
+            <textarea className="input h-24 resize-none py-2" name="workspace-description" aria-label="业务说明" maxLength={DESCRIPTION_MAX} value={draft.description}
+              onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+          </FormRow>
+        </div>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         {!readOnly && <button className="btn-primary self-start" disabled={!dirty || busy}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>}
       </fieldset>

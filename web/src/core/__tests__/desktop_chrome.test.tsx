@@ -273,7 +273,7 @@ describe("macOS & Windows safe areas", () => {
   });
 
   it("marks every header that can touch the window's top-right corner", () => {
-    expect(src("App.tsx")).toContain('className="page-tabs app-drag titlebar-end');
+    expect(css).toContain('html[data-chrome="frameless"] .settings-modal-viewport { padding-top: max(1.25rem, var(--titlebar-h)); }');
     expect(src("App.tsx").match(/app-drag titlebar-end flex h-8|app-drag titlebar-end flex min-h-8/g)).toHaveLength(3);
     // 新设备审批改为右上角浮层：不再占顶栏，浮层落在标题栏高度之下，避开窗口按钮
     expect(src("components/ApprovalBanner.tsx")).not.toContain("app-drag titlebar-end");
@@ -300,7 +300,7 @@ describe("drag regions & browser parity", () => {
     for (const sel of ["button", "a", "input", "textarea", "select", "label", "summary", '[role="button"]', '[role="tab"]', '[role="menuitem"]', '[role="combobox"]']) {
       expect(noDrag![1]).toContain(sel);
     }
-    expect(css).toMatch(/:is\(\.dialog-overlay, \[role="dialog"\], \[role="menu"\], \[role="listbox"\], \.select-menu, \.glass-pop[^)]*\) \{ -webkit-app-region: no-drag; \}/);
+    expect(css).toMatch(/:is\(\.dialog-overlay, \.settings-modal-viewport, \[role="dialog"\], \[role="menu"\], \[role="listbox"\], \.select-menu, \.glass-pop[^)]*\) \{ -webkit-app-region: no-drag; \}/);
   });
 
   it("scopes all chrome rules to frameless desktop windows so the web build gets no extra padding or offsets", () => {

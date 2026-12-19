@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -14,6 +14,7 @@ import ApprovalBanner from "./components/ApprovalBanner";
 import { AssistantDock } from "./components/Assistant";
 import { useEnrollState } from "./components/EnrollWait";
 import { PermissionOnboardingModal, permissionAutoOpenReady } from "./components/PermissionOnboarding";
+import { isSettingsPage, SettingsModal } from "./components/SettingsModal";
 // 静态引入：旧页面的懒加载资源失效后，更新入口仍然可用
 import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDialog } from "./components/Updates";
 import { prepareMedia } from "./core/tunnel/transport";
@@ -194,18 +195,6 @@ function NavLink({
   );
 }
 
-const SETTINGS_LINKS = [
-  { page: "settings", label: "通用", icon: SettingsIcon },
-  { page: "models", label: "模型服务", icon: Server },
-  { page: "channels", label: "渠道", icon: Globe },
-  { page: "mcp", label: "MCP", icon: Workflow },
-  { page: "plugins", label: "插件", icon: Plug },
-  // 「环境」与「账号与访问」已融合为一页；`#/account` 仍可访问并高亮此标签
-  { page: "environments", label: "环境与账号", icon: Network },
-] as const;
-// 「模型服务」下的子页：对话模型（models）之外的标签页
-const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
-const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page) || page === "account";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
 /** 左栏底部设备卡片：展示本机与当前在线设备数量，不把离线历史设备当成故障告警 */
@@ -574,45 +563,6 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
   );
 }
 
-// 设置二级导航：桌面与手机都显示在页面顶部（左栏只保留「设置」一个入口）；切换标签保留当前范围的设备；通用、环境与账号是全局页，不带设备
-// 窄屏横滑：选中项自动滚入可见区，两端还有内容时渐隐提示
-function SettingsLayout({ page, children }: { page: Page; children: ReactNode }) {
-  const device = useConvStore((s) => s.device);
-  const navRef = useRef<HTMLElement>(null);
-  const [edges, setEdges] = useState({ start: false, end: false });
-  const measure = () => {
-    const nav = navRef.current;
-    if (!nav) return;
-    const start = nav.scrollLeft > 1;
-    const end = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
-    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
-  };
-  useEffect(() => {
-    navRef.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
-    measure();
-  }, [page]);
-  useEffect(() => {
-    const nav = navRef.current;
-    if (!nav || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(nav);
-    return () => observer.disconnect();
-  }, []);
-  const fade = (on: boolean) => (on ? "transparent" : "black");
-  const mask = edges.start || edges.end
-    ? `linear-gradient(to right, ${fade(edges.start)}, black 28px, black calc(100% - 28px), ${fade(edges.end)})`
-    : undefined;
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-panel">
-      <nav ref={navRef} className="page-tabs app-drag titlebar-end scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
-        style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
-        {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) || (dest === "environments" && page === "account") ? "page" : undefined}>{label}</a>)}
-      </nav>
-      <div className="min-h-0 flex-1">{children}</div>
-    </div>
-  );
-}
-
 // ⌘K 快速跳转
 function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
   const convs = useConvStore((s) => s.scoped);
@@ -639,10 +589,12 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
     { label: "模型服务", run: () => go("models") },
+    { label: "向量模型", run: () => go("embeddings") },
     { label: "学习模型", run: () => go("proposals") },
-    { label: "设置", run: () => go("settings") },
-    { label: "账号与访问", run: () => go("account") },
-    { label: "环境", run: () => go("environments") },
+    { label: "设置 · 通用", run: () => go("settings") },
+    { label: "设置 · 外观", run: () => go("settings", "appearance") },
+    { label: "设置 · 状态与诊断", run: () => go("settings", "health") },
+    { label: "环境与账号", run: () => go("environments") },
     { label: "开发进度", run: () => go("progress") },
   ];
   const kw = q.trim().toLowerCase();
@@ -821,6 +773,24 @@ function CloseConfirmModal() {
 
 export default function App() {
   const { route, onSavedRoute } = useRoute();
+  const inSettings = isSettingsPage(route.page);
+  const shellRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = shellRef.current;
+    if (el) el.inert = inSettings;
+  }, [inSettings]);
+  const [lastMainRoute, setLastMainRoute] = useState<Route>(() =>
+    inSettings ? { device: "local", page: "inbox" } : route,
+  );
+  useEffect(() => {
+    if (!inSettings) setLastMainRoute(route);
+  }, [inSettings, route]);
+  const mainRoute = inSettings ? lastMainRoute : route;
+  const closeSettings = useCallback(() => {
+    guardLeave(() => {
+      go(lastMainRoute.page, lastMainRoute.id, lastMainRoute.device);
+    });
+  }, [lastMainRoute]);
   useDesktopHostState();
   const [jump, setJump] = useState(false);
   const [updates, setUpdates] = useState(false);
@@ -829,7 +799,9 @@ export default function App() {
   const [collapsed, toggle] = useCollapsed();
   const hostAgents = useDeviceAgents("local").agents;
   const { agents: scopedAgents } = useDeviceAgents(route.device);
+  const { agents: mainScopedAgents } = useDeviceAgents(mainRoute.device);
   const routeConn = useConn(route.device);
+  const mainRouteConn = useConn(mainRoute.device);
   const host = getHostConn();
   const hostPending = host.status.phase === "connecting";
   const controlOnly = isControlOnly();
@@ -883,8 +855,11 @@ export default function App() {
   }, [jump]);
 
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
+  const mainUnknownDevice = mainRoute.device !== "local" && !mainRouteConn?.enabled;
   const device = route.device;
+  const mainDevice = mainRoute.device;
   const scopeKey = routeConn?.identityKey ?? device;
+  const mainScopeKey = mainRouteConn?.identityKey ?? mainDevice;
   // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的联系人不重建
   const range = useConvStore((s) => s.scope);
   const rangeKey = useConn(range)?.identityKey ?? range;
@@ -900,8 +875,7 @@ export default function App() {
       setEnablingLocal(false);
     }
   };
-  // 网页控制端或桌面遥控模式没有本机 AI 服务端：设备页等待跳转到远端设备
-  const controlGate = !noLocalAgent || !hostScoped ? null : remotes.length ? spinner : (
+  const emptyControlGate = (
     <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的 AI 服务端">
       <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         {platform().isDesktop && platform().setRole && host.isRemoteOnly && (
@@ -913,29 +887,73 @@ export default function App() {
       </div>
     </Empty>
   );
+  // 网页控制端或桌面遥控模式没有本机 AI 服务端：设备页等待跳转到远端设备
+  const controlGate = !noLocalAgent || !hostScoped ? null : remotes.length ? spinner : emptyControlGate;
+  const mainHostScoped = mainRoute.device === "local" && !GLOBAL_PAGES.has(mainRoute.page);
+  const mainControlGate = !noLocalAgent || !mainHostScoped ? null : remotes.length ? spinner : emptyControlGate;
   // 启动权限引导只在「正式进入工作台」后自动弹出：遥控模式须已登录且已落到可用设备页；本机模式须服务在线且账号探测结束
   const permissionReady = permissionAutoOpenReady({
     remoteOnly: noLocalAgent,
     signedIn: Boolean(enroll.account),
-    placeholder: controlGate !== null,
-    unknownDevice,
+    placeholder: mainControlGate !== null,
+    unknownDevice: mainUnknownDevice,
     hostPhase: host.status.phase,
     session: enroll.session,
   });
 
+  const settingsSection = route.id === "appearance" ? "appearance" : route.id === "health" ? "health" : "general";
+
   return (
-    <div className="app-shell">
+    <div ref={shellRef} className="app-shell">
       {/* 无边框桌面窗口在窄布局（如放大页面后侧栏隐藏）时的顶部拖拽条，为交通灯 / 右上角窗口按钮留出位置；宽布局与浏览器不显示 */}
       <div className="titlebar-spacer titlebar-spacer-compact" aria-hidden />
       <a className="skip-link" href="#main-content" onClick={(e) => { e.preventDefault(); document.getElementById("main-content")?.focus(); }}>跳到主内容</a>
       <Sidebar route={route} collapsed={collapsed} toggle={toggle} onSearch={() => setJump(true)} onUpdates={openUpdates} />
-      <DeviceContext.Provider value={device}>
-        <main id="main-content" tabIndex={-1} className="app-card">
-          <DeviceBanner route={route} />
+      <DeviceContext.Provider value={mainDevice}>
+        <main id="main-content" tabIndex={-1} aria-hidden={inSettings || undefined} className="app-card">
+          <DeviceBanner route={mainRoute} />
           <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
           <div className="flex min-h-0 flex-1">
           <div data-pages className="min-h-0 min-w-0 flex-1">
+            {mainControlGate ?? (mainUnknownDevice ? (
+              hostPending && !mainRouteConn ? (
+                <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
+              ) : (
+                <Empty icon={<Network className="h-6 w-6" />} title={mainRouteConn ? "该设备已关闭连接" : "未找到该设备"}>
+                  <a className="btn-outline mt-1" href={href("environments")}>前往环境</a>
+                </Empty>
+              )
+            ) : (
+              <Boundary key={mainRoute.page}>
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center text-muted">
+                      <Spinner />
+                    </div>
+                  }
+                >
+                  {mainRoute.page === "home" && <Boss key={rangeKey} routeId={mainRoute.id} agents={mainScopedAgents} />}
+                  {mainRoute.page === "inbox" && <Inbox routeId={mainRoute.id} agents={hostAgents} desktopFilters={!collapsed} />}
+                  {mainRoute.page === "contacts" && <Contacts key={rangeKey} routeId={mainRoute.id} agents={mainScopedAgents} />}
+                  {mainRoute.page === "jobs" && <JobsGate key={rangeKey} routeId={mainRoute.id} />}
+                  {/* 可编辑的资料页不按范围重建：自动范围随设备上下线变化时，正在编辑的内容不能丢；各条目按设备身份各自重建 */}
+                  {mainRoute.page === "wiki" && <Wiki routeId={mainRoute.id} />}
+                  {mainRoute.page === "skills" && <Skills routeId={mainRoute.id} />}
+                  {mainRoute.page === "progress" && <Progress />}
+                  {mainRoute.page === "agents" && <Agents key={mainRoute.id ? mainScopeKey : "list"} routeId={mainRoute.id} onSavedRoute={onSavedRoute} />}
+                </Suspense>
+              </Boundary>
+            ))}
+          </div>
+          {!mainControlGate && !mainUnknownDevice && <AssistantDock route={mainRoute} />}
+          </div>
+          <MobileNav route={route} onUpdates={openUpdates} />
+        </main>
+      </DeviceContext.Provider>
+      {inSettings && (
+        <DeviceContext.Provider value={device}>
+          <SettingsModal route={route} onClose={closeSettings}>
             {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
@@ -945,45 +963,23 @@ export default function App() {
                 </Empty>
               )
             ) : (
-              <Boundary key={route.page}>
-                <Suspense
-                  fallback={
-                    <div className="flex h-full items-center justify-center text-muted">
-                      <Spinner />
-                    </div>
-                  }
-                >
-                  {route.page === "home" && <Boss key={rangeKey} routeId={route.id} agents={scopedAgents} />}
-                  {route.page === "inbox" && <Inbox routeId={route.id} agents={hostAgents} desktopFilters={!collapsed} />}
-                  {route.page === "contacts" && <Contacts key={rangeKey} routeId={route.id} agents={scopedAgents} />}
-                  {route.page === "jobs" && <JobsGate key={rangeKey} routeId={route.id} />}
-                  {/* 可编辑的资料页不按范围重建：自动范围随设备上下线变化时，正在编辑的内容不能丢；各条目按设备身份各自重建 */}
-                  {route.page === "wiki" && <Wiki routeId={route.id} />}
-                  {route.page === "skills" && <Skills routeId={route.id} />}
-                  {route.page === "progress" && <Progress />}
-                  {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} onSavedRoute={onSavedRoute} />}
-                  {isSettingsPage(route.page) && (
-                    <SettingsLayout page={route.page}>
-                      {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
-                        <Tools key={route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
-                      )}
-                      {route.page === "settings" && <Settings />}
-                      {route.page === "environments" && <Environments routeId={route.id} />}
-                      {route.page === "account" && <Account />}
-                      {route.page === "models" && <Models key={route.id ? scopeKey : "models"} tab="chat" routeId={route.id} />}
-                      {route.page === "embeddings" && <Models key={route.id ? scopeKey : "embeddings"} tab="embeddings" routeId={route.id} />}
-                      {route.page === "proposals" && <Models key="proposals" tab="proposals" routeId={route.id} />}
-                    </SettingsLayout>
+              <Boundary key={`${route.page}:${route.page === "settings" ? settingsSection : ""}`}>
+                <Suspense fallback={spinner}>
+                  {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
+                    <Tools key={route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                   )}
+                  {route.page === "settings" && <Settings section={settingsSection} onOpenUpdates={openUpdates} />}
+                  {route.page === "environments" && <Environments routeId={route.id} />}
+                  {route.page === "account" && <Account />}
+                  {route.page === "models" && <Models key={route.id ? scopeKey : "models"} tab="chat" routeId={route.id} />}
+                  {route.page === "embeddings" && <Models key={route.id ? scopeKey : "embeddings"} tab="embeddings" routeId={route.id} />}
+                  {route.page === "proposals" && <Models key="proposals" tab="proposals" routeId={route.id} />}
                 </Suspense>
               </Boundary>
             ))}
-          </div>
-          {!controlGate && !unknownDevice && <AssistantDock route={route} />}
-          </div>
-          <MobileNav route={route} onUpdates={openUpdates} />
-        </main>
-      </DeviceContext.Provider>
+          </SettingsModal>
+        </DeviceContext.Provider>
+      )}
       <QuickJump open={jump} onClose={() => setJump(false)} />
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
       <LeaveDialog />
