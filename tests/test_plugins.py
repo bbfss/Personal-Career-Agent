@@ -67,7 +67,7 @@ def test_example_plugins_and_visibility(client, workspace):
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")} == {
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")
     }
-    assert len(tool_names(client)) == 10
+    assert len(tool_names(client)) == 12
     assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
     for pid, count in (("google-calendar", 3), ("outlook", 4), ("gmail", 2)):
         declared = catalog[pid]["tools"]

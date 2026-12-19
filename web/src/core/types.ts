@@ -200,6 +200,55 @@ export interface WikiDoc extends WikiEntry { meta: Record<string, unknown>; body
 export interface WikiDocCreate { request_id?: string; title: string; category?: string; body: string; agent_access?: boolean }
 export interface WikiDocUpdate { path: string; revision: string; title?: string; category?: string; body?: string; agent_access?: boolean }
 export interface WikiHit { path: string; title: string; snippet: string; score: number; meta: Record<string, unknown> }
+export type WikiTableScope = "per_contact" | "shared";
+export interface WikiTableSummary {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  scope: WikiTableScope;
+  agent_access: boolean;
+  row_count: number;
+  field_count: number;
+  updated: string;
+  revision: string;
+}
+export interface WikiTableRow {
+  id: string;
+  contact_id?: string | null;
+  values: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+}
+export interface WikiTable {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  scope: WikiTableScope;
+  agent_access: boolean;
+  updated: string;
+  revision: string;
+  fields: FieldSpec[];
+  rows: WikiTableRow[];
+}
+export interface WikiTableCreate {
+  id?: string;
+  title: string;
+  description?: string;
+  category?: string;
+  scope?: WikiTableScope;
+  agent_access?: boolean;
+  fields?: Partial<FieldSpec>[];
+}
+export interface WikiTableMetaPatch {
+  revision: string;
+  title?: string;
+  description?: string;
+  category?: string;
+  scope?: WikiTableScope;
+  agent_access?: boolean;
+}
 export interface WikiSyncOp {
   op_id: string;
   origin_device: string;
@@ -374,6 +423,8 @@ export type ServerEvent =
   | {
       type: "wiki";
       path?: string;
+      table_id?: string;
+      table_row?: boolean;
       deleted?: boolean;
       categories?: boolean;
       action?: "create" | "update" | "delete";

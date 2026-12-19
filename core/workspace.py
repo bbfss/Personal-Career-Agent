@@ -138,7 +138,8 @@ class Workspace:
     def wiki_path(self, rel: str, *, write=False, allow_jobs=False) -> Path:
         parts = rel.split("/")
         if (not rel.endswith(".md") or chr(92) in rel or ":" in rel or any(ord(c) < 32 or ord(c) == 127 for c in rel)
-                or any(not p or p.startswith(".") for p in parts) or (write and not allow_jobs and parts[0] == "jobs")):
+                or any(not p or p.startswith(".") for p in parts) or parts[0] == "_tables"
+                or (write and not allow_jobs and parts[0] == "jobs")):
             raise ValueError("非法或只读的知识库路径")
         path = self.wiki_dir
         for part in parts:
@@ -640,7 +641,11 @@ def text_references_private_wiki(
     tool_trace: Any = None,
     trajectory: Any = None,
 ) -> bool:
-    """判断草稿/标注材料是否引用了已设为仅内部的文档（按来源路径、正文片段或无法核验的历史检索轨迹）。"""
+    """判断草稿/标注材料是否引用了已设为仅内部的文档或数据表/隐藏字段。"""
+    from . import wiki_tables
+
+    if wiki_tables.trace_references_private_table(ws, tool_trace, trajectory):
+        return True
     docs = private_wiki_docs(ws) if private_docs is None else private_docs
     if not docs:
         return False

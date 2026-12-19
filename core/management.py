@@ -12,7 +12,7 @@ import yaml
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import wiki_sync
+from . import wiki_sync, wiki_tables
 from .workspace import Doc, coerce, dump_doc, dump_wiki, parse_wiki
 from .workspace_files import Problem, atomic, commit, local_path, revision, sha
 from .workspace_config import SYSTEM_FIELDS, config
@@ -737,9 +737,10 @@ def update_categories(request: Request, body: Categories):
         if any(k not in removed or v not in ids | {""} for k, v in body.moves.items()):
             raise Problem("分类迁移目标无效")
         docs = [d for d in ws.wiki_docs() if d.meta.get("category") in removed]
-        counts = Counter(d.meta["category"] for d in docs)
+        tables_in_removed = [t for t in wiki_tables.list_tables(ws, actor="human") if t.get("category") in removed]
+        counts = Counter(d.meta["category"] for d in docs) + Counter(t["category"] for t in tables_in_removed)
         if counts.keys() - body.moves.keys():
-            raise Problem("分类中仍有文档", "CATEGORY_IN_USE", 409, counts=counts, revision=current["revision"])
+            raise Problem("分类中仍有文档或数据表", "CATEGORY_IN_USE", 409, counts=counts, revision=current["revision"])
         writes = []
         for d in docs:
             safe_path(ws, d.path.relative_to(ws.wiki_dir).as_posix(), write=True)
@@ -747,5 +748,158 @@ def update_categories(request: Request, body: Categories):
             writes.append((d.path, dump_wiki(d)))
         writes.append((categories_path(ws), dump(dict(categories=items))))
         commit(ws.root, writes)
+        if tables_in_removed:
+            wiki_tables.migrate_table_categories(ws, body.moves)
         s.store.publish(dict(type="wiki", categories=True))
         return get_categories(request)
+
+
+# ==================== 知识库多维数据表（Wiki Tables / Bases） ====================
+
+
+class WikiTableCreate(Body):
+    id: str | None = None
+    title: str = Field(min_length=1, max_length=60)
+    description: str = Field(default="", max_length=300)
+    category: str = ""
+    scope: Literal["per_contact", "shared"] = "per_contact"
+    agent_access: bool = True
+    fields: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WikiTableMetaPatch(Revision):
+    title: str | None = Field(default=None, min_length=1, max_length=60)
+    description: str | None = Field(default=None, max_length=300)
+    category: str | None = None
+    scope: Literal["per_contact", "shared"] | None = None
+    agent_access: bool | None = None
+
+
+class WikiTableRowCreate(Body):
+    values: dict[str, Any] = Field(default_factory=dict)
+    contact_id: str | None = None
+
+
+class WikiTableRowPatch(Body):
+    values: dict[str, Any] = Field(default_factory=dict)
+    contact_id: str | None = None
+    expected: dict[str, Any] | None = None
+
+
+@router.get("/wiki/tables")
+def list_wiki_tables(request: Request):
+    return wiki_tables.list_tables(state(request).ws, actor="human")
+
+
+@router.post("/wiki/tables")
+def create_wiki_table(request: Request, body: WikiTableCreate):
+    s = state(request)
+    created = wiki_tables.create_table(
+        s.ws,
+        title=body.title,
+        description=body.description,
+        category=body.category,
+        scope=body.scope,
+        agent_access=body.agent_access,
+        fields=body.fields,
+        table_id=body.id,
+    )
+    s.store.publish({"type": "wiki", "table_id": created["id"], "action": "create"})
+    return created
+
+
+@router.get("/wiki/tables/{table_id}")
+def get_wiki_table(table_id: str, request: Request):
+    table = wiki_tables.get_table(state(request).ws, table_id, actor="human")
+    if table is None:
+        raise Problem("数据表不存在", "NOT_FOUND", 404)
+    return table
+
+
+@router.patch("/wiki/tables/{table_id}")
+def patch_wiki_table(table_id: str, request: Request, body: WikiTableMetaPatch):
+    s = state(request)
+    updated = wiki_tables.update_table_meta(
+        s.ws,
+        table_id,
+        revision_str=body.revision,
+        title=body.title,
+        description=body.description,
+        category=body.category,
+        scope=body.scope,
+        agent_access=body.agent_access,
+    )
+    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}")
+def delete_wiki_table(table_id: str, rev: str, request: Request):
+    s = state(request)
+    res = wiki_tables.delete_table(s.ws, table_id, revision_str=rev)
+    s.store.publish({"type": "wiki", "table_id": table_id, "action": "delete"})
+    return res
+
+
+@router.post("/wiki/tables/{table_id}/fields")
+def add_wiki_table_field(table_id: str, request: Request, body: CreateField):
+    s = state(request)
+    updated = wiki_tables.add_field(s.ws, table_id, body.field, revision_str=body.revision)
+    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    return updated
+
+
+@router.patch("/wiki/tables/{table_id}/fields/{field_name}")
+def patch_wiki_table_field(table_id: str, field_name: str, request: Request, body: ChangeField):
+    s = state(request)
+    updated = wiki_tables.update_field(
+        s.ws,
+        table_id,
+        field_name,
+        body.changes,
+        revision_str=body.revision,
+        replacements=body.replacements,
+    )
+    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}/fields/{field_name}")
+def delete_wiki_table_field(table_id: str, field_name: str, rev: str, request: Request):
+    s = state(request)
+    updated = wiki_tables.delete_field(s.ws, table_id, field_name, revision_str=rev)
+    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    return updated
+
+
+@router.post("/wiki/tables/{table_id}/rows")
+def add_wiki_table_row(table_id: str, request: Request, body: WikiTableRowCreate):
+    s = state(request)
+    res = wiki_tables.add_row(s.ws, table_id, body.values, actor="human", contact_id=body.contact_id)
+    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
+    return res
+
+
+@router.patch("/wiki/tables/{table_id}/rows/{row_id}")
+def patch_wiki_table_row(table_id: str, row_id: str, request: Request, body: WikiTableRowPatch):
+    s = state(request)
+    res = wiki_tables.update_row(
+        s.ws,
+        table_id,
+        row_id,
+        body.values,
+        actor="human",
+        contact_id=body.contact_id,
+        update_contact_id="contact_id" in body.model_fields_set,
+        expected=body.expected,
+    )
+    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
+    return res
+
+
+@router.delete("/wiki/tables/{table_id}/rows/{row_id}")
+def delete_wiki_table_row(table_id: str, row_id: str, request: Request):
+    s = state(request)
+    res = wiki_tables.delete_row(s.ws, table_id, row_id)
+    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
+    return res

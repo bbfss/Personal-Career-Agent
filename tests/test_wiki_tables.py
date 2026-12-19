@@ -1,0 +1,326 @@
+"""知识库多维数据表（Wiki Tables / Bases）端到端测试：
+覆盖 REST CRUD、老板手工增删改字段、AI 工具权限隔离、动态 <wiki-catalog> 注入与老板助理建表。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core import agent_loop, llm, wiki_tables
+from core.channels_adapter import build_channels
+from core.server import create_app
+from core.tools import ToolContext
+
+
+INDUSTRY_RE = re.compile("骑手|招聘|客服|站长|站点|车辆|电动车|岗位|面试|入职|求职|押金|健康证|跑单|美团|饿了么")
+
+
+@pytest.fixture()
+def general_client(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
+    monkeypatch.setenv("PCA_SECRETS", str(tmp_path / "secrets.json"))
+    for key in ("PCA_WORKSPACE_NAME", "PCA_DEMO_PRESET", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
+        yield c
+
+
+def test_wiki_table_rest_schema_and_row_crud(general_client):
+    c = general_client
+    assert "wiki_tables_v1" in c.get("/api/env/info").json()["capabilities"]
+    assert c.get("/api/wiki/tables").json() == []
+
+    # 1) 创建数据表
+    created = c.post("/api/wiki/tables", json={
+        "title": "到访登记表",
+        "description": "登记预约来访信息",
+        "agent_access": True,
+        "fields": [
+            {"name": "visitor", "label": "姓名", "type": "string", "required": True, "ai_access": "write"},
+            {"name": "status", "label": "状态", "type": "enum", "options": ["待到访", "已到访"], "default": "待到访", "ai_access": "write"},
+            {"name": "internal_cost", "label": "内部备注", "type": "string", "ai_access": "none"},
+            {"name": "owner_note", "label": "老板批注", "type": "string", "ai_access": "read"},
+        ],
+    })
+    assert created.status_code == 200, created.text
+    table = created.json()
+    tid = table["id"]
+    rev = table["revision"]
+    assert table["title"] == "到访登记表"
+    assert len(table["fields"]) == 4
+
+    # 2) 老板手动新增字段（中文名自动生成 ASCII 编号）
+    added = c.post(f"/api/wiki/tables/{tid}/fields", json={
+        "revision": rev,
+        "field": {"label": "来访人数", "type": "int", "ai_access": "write"},
+    })
+    assert added.status_code == 200, added.text
+    added_data = added.json()
+    count_field = added_data["created"]["name"]
+    assert count_field.startswith("f_")
+    rev = added_data["revision"]
+
+    # 乐观锁冲突检查
+    stale = c.post(f"/api/wiki/tables/{tid}/fields", json={
+        "revision": "stale-rev",
+        "field": {"label": "渠道来源", "type": "string"},
+    })
+    assert stale.status_code == 409
+
+    # 3) 行记录增删改（默认值自动填充、支持字段名或中文名）
+    r_bad = c.post(f"/api/wiki/tables/{tid}/rows", json={"values": {count_field: 2}})
+    assert r_bad.status_code == 422  # 缺必填项 visitor
+
+    r1 = c.post(f"/api/wiki/tables/{tid}/rows", json={"values": {"visitor": "王小明", count_field: 2, "internal_cost": "VIP"}})
+    assert r1.status_code == 200, r1.text
+    row = r1.json()["row"]
+    assert row["values"]["status"] == "待到访"  # 自动带入默认值
+    assert row["values"][count_field] == 2
+
+    # 已有数据的字段禁止改类型（除 int -> number 外）
+    rev = c.get(f"/api/wiki/tables/{tid}").json()["revision"]
+    lock_res = c.patch(f"/api/wiki/tables/{tid}/fields/{count_field}", json={
+        "revision": rev,
+        "changes": {"type": "date"},
+    })
+    assert lock_res.status_code == 409
+
+    # 单选选项删除且仍在行数据中使用但未给替换值 → 409 OPTIONS_IN_USE
+    in_use_res = c.patch(f"/api/wiki/tables/{tid}/fields/status", json={
+        "revision": rev,
+        "changes": {"options": ["预约中", "已到访"]},
+    })
+    assert in_use_res.status_code == 409
+    assert in_use_res.json()["code"] == "OPTIONS_IN_USE"
+
+    # 单选选项改名替换同步更新行记录与默认值
+    opt_res = c.patch(f"/api/wiki/tables/{tid}/fields/status", json={
+        "revision": rev,
+        "changes": {"options": ["预约中", "已到访"]},
+        "replacements": {"待到访": "预约中"},
+    })
+    assert opt_res.status_code == 200, opt_res.text
+    assert opt_res.json()["rows"][0]["values"]["status"] == "预约中"
+    rev = opt_res.json()["revision"]
+
+    # 行内更新带 expected 冲突校验（不匹配时 409 ROW_CONFLICT）
+    conflict_row = c.patch(f"/api/wiki/tables/{tid}/rows/{row['id']}", json={
+        "values": {"状态": "已到访"},
+        "expected": {"status": "过期旧值"},
+    })
+    assert conflict_row.status_code == 409
+    assert conflict_row.json()["code"] == "ROW_CONFLICT"
+
+    # 重名建表拒绝（409 CONFLICT）
+    dup = c.post("/api/wiki/tables", json={"title": "到访登记表"})
+    assert dup.status_code == 409
+
+    # 行内更新 + 删除字段 + 删除行 + 删除表
+    up_row = c.patch(f"/api/wiki/tables/{tid}/rows/{row['id']}", json={"values": {"状态": "已到访"}})
+    assert up_row.status_code == 200
+    assert up_row.json()["row"]["values"]["status"] == "已到访"
+
+    rev = c.get(f"/api/wiki/tables/{tid}").json()["revision"]
+    del_field = c.delete(f"/api/wiki/tables/{tid}/fields/{count_field}", params={"rev": rev})
+    assert del_field.status_code == 200
+    assert count_field not in del_field.json()["rows"][0]["values"]
+    rev = del_field.json()["revision"]
+
+    assert c.delete(f"/api/wiki/tables/{tid}/rows/{row['id']}").status_code == 200
+    assert c.get(f"/api/wiki/tables/{tid}").json()["rows"] == []
+
+    rev = c.get(f"/api/wiki/tables/{tid}").json()["revision"]
+    assert c.delete(f"/api/wiki/tables/{tid}", params={"rev": rev}).status_code == 200
+    assert c.get(f"/api/wiki/tables/{tid}").status_code == 404
+
+
+def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
+    c = general_client
+    S = c.app.state.pca
+    cid = c.post("/api/contacts", json={"name": "林女士"}).json()["id"]
+    other_cid = c.post("/api/contacts", json={"name": "陈先生"}).json()["id"]
+    S.store.add_message(cid, "customer", "帮我登记下明天到访")
+
+    # 公开表（含 write / read / none 三种权限字段）+ 仅内部表
+    pub = c.post("/api/wiki/tables", json={
+        "id": "visit_log",
+        "title": "到访登记表",
+        "agent_access": True,
+        "fields": [
+            {"name": "name", "label": "姓名", "type": "string", "required": True, "ai_access": "write"},
+            {"name": "visit_at", "label": "到访时间", "type": "string", "ai_access": "write"},
+            {"name": "vip_level", "label": "等级", "type": "string", "ai_access": "read"},
+            {"name": "secret_memo", "label": "底价备注", "type": "string", "ai_access": "none"},
+        ],
+    }).json()
+    c.post("/api/wiki/tables", json={
+        "id": "finance_private",
+        "title": "内部财务账本",
+        "agent_access": False,
+        "fields": [{"name": "item", "label": "科目", "type": "string", "ai_access": "write"}],
+    })
+    c.post(f"/api/wiki/tables/{pub['id']}/rows", json={
+        "contact_id": cid,
+        "values": {"name": "林女士", "visit_at": "周三", "vip_level": "金卡", "secret_memo": "绝密底价888"},
+    })
+    c.post(f"/api/wiki/tables/{pub['id']}/rows", json={
+        "contact_id": other_cid,
+        "values": {"name": "陈先生", "visit_at": "周四", "vip_level": "银卡", "secret_memo": "绝密999"},
+    })
+
+    agent_ctx = ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
+
+    # 1) 动态 <wiki-catalog> 只在 turn_context 暴露公开表，不进静态 System Prompt，不漏内部表，且 100% 行业中性
+    staff = agent_loop.staff_of(agent_ctx, cid)
+    sys_prompt = agent_loop.system_prompt(agent_ctx, cid, staff)
+    turn_ctx = agent_loop.turn_context(agent_ctx, cid, staff, query="帮我登记下明天到访")
+    assert "到访登记表" not in sys_prompt and "<wiki-catalog>" not in sys_prompt
+    assert "<wiki-catalog>" in turn_ctx and "到访登记表" in turn_ctx and "visit_log" in turn_ctx
+    assert "内部财务账本" not in turn_ctx and "finance_private" not in turn_ctx
+    assert not INDUSTRY_RE.findall(turn_ctx)
+
+    # 2) B1 & B2 严格隔离验证：
+    # - 外部 AI 不传 contact_id 查询 per_contact 表，依然强制仅返回当前联系人的记录（绝不泄露陈先生）
+    queried_no_cid = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "到访登记表", "query": "陈先生"})
+    assert queried_no_cid["ok"] is True
+    assert queried_no_cid["result"]["total"] == 0
+
+    queried = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "到访登记表"})
+    assert queried["ok"] is True
+    assert queried["result"]["total"] == 1
+    row_vals = queried["result"]["rows"][0]["values"]
+    assert row_vals["name"] == "林女士" and row_vals["vip_level"] == "金卡"
+    assert "secret_memo" not in row_vals and "绝密" not in json.dumps(queried, ensure_ascii=False)
+
+    cross_contact = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "visit_log", "contact_id": other_cid})
+    assert cross_contact["ok"] is False
+
+    # - B2 越权篡改拦截：拿另一个联系人的 row_id 调用 upsert_wiki_table_row 必须拒绝
+    other_rows = c.get(f"/api/wiki/tables/{pub['id']}").json()["rows"]
+    other_row_id = next(r["id"] for r in other_rows if r.get("contact_id") == other_cid)
+    hijack = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "visit_log",
+        "row_id": other_row_id,
+        "values": {"visit_at": "被越权篡改"},
+    })
+    assert hijack["ok"] is False
+
+    # - 共享参考表（scope=shared）默认字段 ai_access=read，对外 AI 可查全部行但不能篡改
+    shared_tbl = c.post("/api/wiki/tables", json={
+        "id": "price_list",
+        "title": "价目表",
+        "scope": "shared",
+        "agent_access": True,
+        "fields": [
+            {"name": "item", "label": "项目", "type": "string"},
+            {"name": "price", "label": "价格", "type": "number"},
+        ],
+    }).json()
+    assert all(f["ai_access"] == "read" for f in shared_tbl["fields"])
+    c.post("/api/wiki/tables/price_list/rows", json={"values": {"item": "年卡", "price": 1999}})
+    q_shared = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "price_list"})
+    assert q_shared["ok"] is True and q_shared["result"]["total"] == 1
+    tamper_shared = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "price_list",
+        "match": {"item": "年卡"},
+        "values": {"price": 0},
+    })
+    assert tamper_shared["ok"] is False
+
+    # - M4 学习数据脱敏守卫：引用已设为私密的表/字段轨迹会被 text_references_private_wiki 捕获
+    from core.workspace import text_references_private_wiki
+    tainted_trace = [{
+        "name": "query_wiki_table",
+        "arguments": {"table_id": "visit_log"},
+        "ok": True,
+        "result": {"table_id": "visit_log", "rows": [{"id": "r1", "values": {"secret_memo": "绝密底价888"}}]},
+    }]
+    assert text_references_private_wiki(S.ws, "普通回复", tool_trace=tainted_trace) is True
+
+    # - M10 分类删除联动检查与迁移
+    cat_rev = c.get("/api/wiki/categories").json()["revision"]
+    cats = c.put("/api/wiki/categories", json={"revision": cat_rev, "items": [{"id": "ops", "name": "运营"}]}).json()
+    t_rev = c.get("/api/wiki/tables/price_list").json()["revision"]
+    assert c.patch("/api/wiki/tables/price_list", json={"revision": t_rev, "category": "ops"}).status_code == 200
+    assert c.put("/api/wiki/categories", json={"revision": cats["revision"], "items": []}).status_code == 409
+    moved = c.put("/api/wiki/categories", json={"revision": cats["revision"], "items": [], "moves": {"ops": ""}})
+    assert moved.status_code == 200
+    assert c.get("/api/wiki/tables/price_list").json()["category"] == ""
+
+    # - m2 保留目录 _tables 禁止作为普通文档路径写入
+    with pytest.raises(ValueError):
+        S.ws.wiki_path("_tables/evil.md", write=True)
+
+    # 3) upsert_wiki_table_row：可写字段正常更新当前联系人记录；只读/隐藏字段严格拒绝
+    up = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "visit_log",
+        "values": {"到访时间": "明天下午3点"},
+    })
+    assert up["ok"] is True and up["result"]["action"] == "updated"
+    assert up["result"]["row"]["values"]["visit_at"] == "明天下午3点"
+
+    bad_read = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "visit_log",
+        "values": {"vip_level": "钻石"},
+    })
+    assert bad_read["ok"] is False
+
+    bad_none = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "visit_log",
+        "values": {"secret_memo": "篡改"},
+    })
+    assert bad_none["ok"] is False
+
+
+def test_boss_assistant_creates_and_maintains_wiki_table(general_client, monkeypatch):
+    c = general_client
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    script = [
+        {"role": "assistant", "tool_calls": [{
+            "id": "t1",
+            "function": {
+                "name": "create_wiki_table",
+                "arguments": json.dumps({
+                    "title": "会员约课表",
+                    "description": "登记会员约课记录",
+                    "fields_json": json.dumps([
+                        {"label": "会员姓名", "type": "string", "required": True},
+                        {"label": "课程", "type": "enum", "options": ["瑜伽", "普拉提"]},
+                    ], ensure_ascii=False),
+                }, ensure_ascii=False),
+            },
+        }]},
+        {"role": "assistant", "tool_calls": [{
+            "id": "t2",
+            "function": {
+                "name": "add_wiki_table_field",
+                "arguments": json.dumps({
+                    "table_id": "会员约课表",
+                    "label": "约课日期",
+                    "field_type": "date",
+                }, ensure_ascii=False),
+            },
+        }]},
+        {"role": "assistant", "content": "已按你的要求在知识库创建「会员约课表」并补充了约课日期字段。"},
+    ]
+
+    def fake_chat(messages, **kwargs):
+        return script.pop(0)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    res = c.post("/api/assistant/messages", json={"text": "帮我在知识库建一张会员约课表，记姓名、课程和约课日期"})
+    assert res.status_code == 200, res.text
+    assistant_msg = res.json()["assistant"]
+    assert any(r["kind"] == "wiki" and r["id"].startswith("table:") and r["title"] == "会员约课表" for r in assistant_msg["refs"])
+
+    tables = c.get("/api/wiki/tables").json()
+    assert len(tables) == 1 and tables[0]["title"] == "会员约课表"
+    full = c.get(f"/api/wiki/tables/{tables[0]['id']}").json()
+    assert [f["label"] for f in full["fields"]] == ["会员姓名", "课程", "约课日期"]

@@ -326,9 +326,12 @@ def _wiki_doc_title(doc: Any) -> str:
 
 
 def wiki_catalog_summary(ctx: ToolContext, *, max_items: int = 40) -> str:
-    """汇总当前 AI 可读的知识库标题目录，仅用于每轮动态区附加，不进入静态 System Prompt。"""
+    """汇总当前 AI 可读的知识库标题与数据表目录，仅用于每轮动态区附加，不进入静态 System Prompt。"""
+    from . import wiki_tables
+
     docs = ctx.workspace.wiki_docs(actor="agent", metadata_only=True)
-    if not docs:
+    tables = wiki_tables.list_tables(ctx.workspace, actor="agent")
+    if not docs and not tables:
         return ""
     wiki_root = ctx.workspace.wiki_dir
     general_titles: list[str] = []
@@ -352,6 +355,15 @@ def wiki_catalog_summary(ctx: ToolContext, *, max_items: int = 40) -> str:
         extra = len(general_titles) - len(shown)
         suffix = f"（另有 {extra} 篇可用 search_wiki 按关键词检索）" if extra > 0 else ""
         lines.append(f"- 文档：{'、'.join(shown)}{suffix}")
+    if tables:
+        t_parts = []
+        for t in tables[:15]:
+            flabels = "/".join(f["label"] for f in (t.get("fields") or [])[:6])
+            scope_tag = "共享参考" if t.get("scope") == "shared" else "按联系人"
+            t_parts.append(f"{t['title']}（id={t['id']}，{scope_tag}" + (f"，字段：{flabels}" if flabels else "") + "）")
+        extra_t = len(tables) - len(t_parts)
+        t_suffix = f"（另有 {extra_t} 张表可用 query_wiki_table 查看）" if extra_t > 0 else ""
+        lines.append(f"- 数据表：{'、'.join(t_parts)}{t_suffix}（查表用 query_wiki_table，登记/更新用 upsert_wiki_table_row）")
     if job_count > 0:
         lines.append(f'- 岗位目录：共 {job_count} 篇（查询岗位时调用 search_wiki(category="jobs")）')
     return "\n".join(lines)
@@ -379,7 +391,7 @@ def turn_context(
         can_search_wiki = (
             has_wiki_search_tool
             if has_wiki_search_tool is not None
-            else "search_wiki" in {t["function"]["name"] for t in tools_for(ctx, staff)}
+            else bool({"search_wiki", "query_wiki_table"} & {t["function"]["name"] for t in tools_for(ctx, staff)})
         )
         wiki_catalog = wiki_catalog_summary(ctx) if can_search_wiki else ""
     return render_turn_context(
@@ -1257,7 +1269,7 @@ def _prepare_turn(
         staff,
         query=last_user,
         contact_profile_update=profile_update,
-        has_wiki_search_tool="search_wiki" in {t["function"]["name"] for t in tools},
+        has_wiki_search_tool=bool({"search_wiki", "query_wiki_table"} & {t["function"]["name"] for t in tools}),
         reply_rhythm=rhythm,
         context_messages=hist,
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
