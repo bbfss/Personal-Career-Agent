@@ -79,6 +79,27 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
   created_at REAL NOT NULL,
   basis TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS system_alerts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id    TEXT NOT NULL,
+  category    TEXT NOT NULL CHECK(category IN ('usage_gap','service_issue','tech_bug')),
+  source      TEXT NOT NULL,
+  summary     TEXT NOT NULL,
+  detail      TEXT NOT NULL DEFAULT '',
+  contact_id  TEXT,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_system_alerts_created ON system_alerts(created_at DESC);
+CREATE TABLE IF NOT EXISTS wiki_changes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  action      TEXT NOT NULL CHECK(action IN ('create','update','delete')),
+  path        TEXT NOT NULL,
+  title       TEXT NOT NULL DEFAULT '',
+  actor       TEXT NOT NULL DEFAULT '本机',
+  is_private  INTEGER NOT NULL DEFAULT 0,
+  created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_changes_created ON wiki_changes(created_at DESC);
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
@@ -1187,6 +1208,143 @@ class Store:
             return True
         finally:
             self.assistant_lock.release()
+
+    def add_system_alert(
+        self,
+        category: str,
+        source: str,
+        summary: str,
+        *,
+        detail: str = "",
+        contact_id: str | None = None,
+        publish: bool = True,
+    ) -> dict[str, Any]:
+        """记录一条供老板助理消化翻译的系统诊断或知识缺口事件（保留最近 500 条）。"""
+        if category not in ("usage_gap", "service_issue", "tech_bug"):
+            raise ValueError(f"非法告警分类：{category}")
+        prefix = {"usage_gap": "gap", "service_issue": "svc", "tech_bug": "err"}[category]
+        event_id = f"{prefix}-{uuid.uuid4().hex[:6]}"
+        now = time.time()
+        clean_source = str(source or "system").strip()[:64] or "system"
+        clean_summary = str(summary or "").strip()[:300]
+        clean_detail = str(detail or "").strip()[:600]
+        cid = str(contact_id).strip() if contact_id else None
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO system_alerts(event_id,category,source,summary,detail,contact_id,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (event_id, category, clean_source, clean_summary, clean_detail, cid, now),
+            )
+            self._db.execute(
+                "DELETE FROM system_alerts WHERE id NOT IN "
+                "(SELECT id FROM system_alerts ORDER BY id DESC LIMIT 500)"
+            )
+            aid = cur.lastrowid
+        item = {
+            "id": aid,
+            "event_id": event_id,
+            "category": category,
+            "source": clean_source,
+            "summary": clean_summary,
+            "detail": clean_detail,
+            "contact_id": cid,
+            "created_at": now,
+        }
+        if publish:
+            self.publish({"type": "system_alert", "event_id": event_id, "category": category, "source": clean_source})
+        return item
+
+    def list_system_alerts(
+        self,
+        *,
+        limit: int = 50,
+        category: str | None = None,
+        since_hours: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """按时间倒序读取系统告警与资料缺口事件。"""
+        cap = max(1, min(100, int(limit or 50)))
+        clauses: list[str] = []
+        args: list[Any] = []
+        if category:
+            clauses.append("category=?")
+            args.append(str(category).strip())
+        if since_hours is not None and since_hours > 0:
+            clauses.append("created_at>=?")
+            args.append(time.time() - float(since_hours) * 3600.0)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM system_alerts{where} ORDER BY id DESC LIMIT ?",
+                (*args, cap),
+            ).fetchall()
+        return [
+            {k: r[k] for k in ("id", "event_id", "category", "source", "summary", "detail", "contact_id", "created_at")}
+            for r in rows
+        ]
+
+    def add_wiki_change(
+        self,
+        action: str,
+        path: str,
+        *,
+        title: str = "",
+        actor: str = "本机",
+        is_private: bool = False,
+    ) -> dict[str, Any]:
+        """记录知识库文档的新增、修改或删除动态（保留最近 500 条）。"""
+        if action not in ("create", "update", "delete"):
+            raise ValueError(f"非法知识库变更类型：{action}")
+        now = time.time()
+        clean_path = str(path or "").strip()[:300]
+        clean_title = str(title or "").strip()[:200]
+        clean_actor = str(actor or "本机").strip()[:80] or "本机"
+        priv = 1 if is_private else 0
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO wiki_changes(action,path,title,actor,is_private,created_at) VALUES (?,?,?,?,?,?)",
+                (action, clean_path, clean_title, clean_actor, priv, now),
+            )
+            self._db.execute(
+                "DELETE FROM wiki_changes WHERE id NOT IN "
+                "(SELECT id FROM wiki_changes ORDER BY id DESC LIMIT 500)"
+            )
+            cid = cur.lastrowid
+        return {
+            "id": cid,
+            "action": action,
+            "path": clean_path,
+            "title": clean_title,
+            "actor": clean_actor,
+            "is_private": bool(priv),
+            "created_at": now,
+        }
+
+    def list_wiki_changes(
+        self,
+        *,
+        limit: int = 30,
+        include_private: bool = False,
+    ) -> list[dict[str, Any]]:
+        """按时间倒序读取知识库变更动态；默认隐藏仅内部文档记录。"""
+        cap = max(1, min(100, int(limit or 30)))
+        where = "" if include_private else " WHERE is_private=0"
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM wiki_changes{where} ORDER BY id DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "action": r["action"],
+                "path": r["path"],
+                "title": r["title"],
+                "actor": r["actor"],
+                "is_private": bool(r["is_private"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     def conversation_starts(self):
         with self._lock:

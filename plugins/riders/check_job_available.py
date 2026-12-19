@@ -106,6 +106,14 @@ def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str |
                         district: str | None = None, keyword: str | None = None, near: str | None = None,
                         max_km: float | None = None, shift: str | None = None, limit: int = 5) -> dict:
     jobs = ctx.workspace.jobs(actor=ctx.actor)
+    if not jobs:
+        return {
+            "jobs": [],
+            "total": 0,
+            "catalog_empty": True,
+            "catalog": "jobs",
+            "note": "当前工作区尚未录入任何岗位文档，请勿继续重复检索岗位，直接依据已有知识库答复或说明需核实。",
+        }
     notes: list[str] = []
     if job_id:
         jobs = [j for j in jobs if j.id == job_id]
@@ -115,7 +123,13 @@ def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str |
         if reason:
             return {"jobs": [], "total": 0, "note": f"{job_id}：{reason}"}
 
-    hits = [j for j in jobs if _unavailable_reason(j.meta) is None and _match(j, city, district, keyword, shift)]
+    matched = [j for j in jobs if _match(j, city, district, keyword, shift)]
+    hits = [j for j in matched if _unavailable_reason(j.meta) is None]
+    unavailable = [
+        {**_summary(j), "status": str(j.meta.get("status", "open")), "reason": _unavailable_reason(j.meta)}
+        for j in matched
+        if _unavailable_reason(j.meta) is not None
+    ]
     items = [_summary(j) for j in hits]
 
     if near:
@@ -147,8 +161,14 @@ def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str |
 
     total = len(items)
     out: dict[str, Any] = {"jobs": items[:max(1, int(limit))], "total": total}
+    if unavailable:
+        out["unavailable"] = unavailable[:5]
     if total == 0:
-        notes.append("没有符合条件且仍有名额的岗位，可放宽城市、区县或班次条件")
+        if unavailable:
+            reasons = "；".join(f"{u['title'] or u['id']}（{u['reason']}）" for u in unavailable[:3])
+            notes.append(f"命中岗位当前均不可招：{reasons}")
+        else:
+            notes.append("没有符合条件且仍有名额的岗位，可放宽城市、区县或班次条件")
     if notes:
         out["note"] = "；".join(notes)
     return out

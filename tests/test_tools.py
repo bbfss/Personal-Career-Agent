@@ -105,6 +105,17 @@ def test_check_job_filters_full_and_paused(ctx):
     assert "paused" in ok(call_tool(ctx, "check_job_available", {"job_id": "sh-pd-006"}))["note"]
     shift = ok(call_tool(ctx, "check_job_available", {"city": "上海", "shift": "兼职"}))
     assert [j["id"] for j in shift["jobs"]] == ["sh-xh-005"]
+    full_kw = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "keyword": "星光大道"}))
+    assert full_kw["total"] == 0 and full_kw["unavailable"][0]["id"] == "hz-bj-003"
+    assert "招满" in full_kw["note"]
+
+
+def test_check_job_empty_catalog_signal(ctx):
+    for f in ctx.workspace.jobs_dir.glob("*.md"):
+        f.unlink()
+    res = ok(call_tool(ctx, "check_job_available", {"limit": 20}))
+    assert res["total"] == 0 and res["catalog_empty"] is True
+    assert "可放宽" not in res["note"]
 
 
 def test_check_job_sorted_by_near(ctx, monkeypatch):

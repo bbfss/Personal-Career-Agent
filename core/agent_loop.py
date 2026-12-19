@@ -52,10 +52,73 @@ HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 8
 DEFAULT_MAX_BUBBLES = 4
 _VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill", "check_job_available"})
+_SEARCH_LOOP_TOOLS = frozenset({"search_wiki", "check_job_available"})
+_CATALOG_EMPTY_REMINDER = (
+    "对应业务资料目录当前为空，不要继续换词重复查询该目录。"
+    "请先完成已确认的必要记录或转交动作，再结合现有资料与边界原则直接调用 "
+    "send_message(messages=[...], continuing=false) 自然回复对方。"
+)
+_REPEATED_SEARCH_REMINDER = (
+    "本轮已多次检索但未获取新资料，请停止继续翻查，避免回复超时。"
+    "如有待记录的关键信息请一并落盘，并立即调用 send_message(messages=[...], continuing=false) 回复对方。"
+)
 _FINAL_ROUND_SEND_REMINDER = (
     "本轮工具调用次数即将达上限。请停止继续查询，如有未落盘的关键写操作一并完成，并立即调用 "
     "send_message(messages=[...], continuing=false) 向对方给出最终口语回复。"
 )
+
+
+def _record_system_alert(
+    ctx: ToolContext,
+    category: str,
+    source: str,
+    summary: str,
+    *,
+    detail: str = "",
+    contact_id: str | None = None,
+) -> None:
+    """将诊断事件写入本地告警箱供老板助理消化汇报；写入失败绝不影响主流程。"""
+    adder = getattr(ctx.store, "add_system_alert", None)
+    if not callable(adder):
+        return
+    try:
+        adder(category, source, summary, detail=detail, contact_id=contact_id)
+    except Exception:
+        log.debug("写入系统告警失败", exc_info=True)
+
+
+def _classify_turn_error(exc: Exception, message: str) -> tuple[str, str, str]:
+    """将自动回复异常归类为 usage_gap / service_issue / tech_bug，并生成面向非技术老板的摘要。"""
+    text = str(message or exc or "")
+    if "LLM 未配置" in text or "未配置" in text:
+        return (
+            "usage_gap",
+            "尚未配置可用 AI 模型，自动回复无法运行",
+            "需要前往设置页配置并启用模型服务。",
+        )
+    if "HTTP 429" in text:
+        return (
+            "service_issue",
+            "当前 AI 模型额度已用完或触发限流，自动回复失败",
+            "请检查模型额度，或在设置中切换备用模型服务。",
+        )
+    if "HTTP 401" in text or "HTTP 403" in text:
+        return (
+            "service_issue",
+            "当前 AI 模型密钥无效或无所选模型权限，自动回复失败",
+            "请检查模型密钥或更换当前密钥有权限访问的模型。",
+        )
+    if "TimeoutError" in text or "连接失败" in text or "HTTP 5" in text:
+        return (
+            "service_issue",
+            "模型服务响应超时或暂时不稳定，本轮自动回复未能发出",
+            f"模型接口未在时限内返回结果（{text[:120]}），可稍后重试或切换更稳定的模型通道。",
+        )
+    return (
+        "tech_bug",
+        "自动回复流程发生程序异常，本轮消息未能发出",
+        f"异常类型：{type(exc).__name__}；摘要：{text[:160]}",
+    )
 REQUIRE_SEND_MESSAGE_ENV = "PCA_REQUIRE_SEND_MESSAGE"
 log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
@@ -765,6 +828,11 @@ def _run_tool_rounds(
     retried_text = False
     voice_refreshed = False
     final_round_nudged = False
+    catalog_empty_nudged = False
+    repeated_search_nudged = False
+    reported_empty_catalogs: set[str] = set()
+    search_calls_seen = 0
+    empty_search_calls = 0
     msgs = list(messages)
 
     def _finish(final_text: str) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -891,7 +959,7 @@ def _run_tool_rounds(
         traj_text = "" if (text and (_unsafe_text(text) or FEEDBACK_TAG_RE.search(text))) else text
         trajectory.append({"role": "assistant", "content": traj_text, "tool_calls": sanitized_calls})
         msgs.append({"role": "assistant", "content": text, "tool_calls": normalized_calls})
-        msgs.extend(_exec_tool_calls(
+        tool_msgs = _exec_tool_calls(
             ctx,
             contact_id,
             normalized_calls,
@@ -906,15 +974,71 @@ def _run_tool_rounds(
             max_bubbles=max_bubbles,
             delivery_state=delivery_state,
             deferred_handoffs=deferred_handoffs,
-        ))
+        )
+        msgs.extend(tool_msgs)
         if delivery_state.get("delivery_interrupted") or delivery_state["final_delivered"] or (
             deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
         ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
+        call_name_by_id = {c["id"]: c["function"]["name"] for c in normalized_calls}
+        round_catalog_empty = False
+        for tm in tool_msgs:
+            if tm.get("role") != "tool":
+                continue
+            tname = call_name_by_id.get(str(tm.get("tool_call_id") or ""), "")
+            if tname not in _SEARCH_LOOP_TOOLS:
+                continue
+            search_calls_seen += 1
+            try:
+                parsed = json.loads(tm.get("content") or "{}")
+            except ValueError:
+                parsed = {}
+            res_body = parsed.get("result") if isinstance(parsed, dict) else None
+            if isinstance(res_body, dict) and res_body.get("catalog_empty"):
+                round_catalog_empty = True
+                empty_search_calls += 1
+                cat = str(res_body.get("catalog") or tname)
+                if cat not in reported_empty_catalogs:
+                    reported_empty_catalogs.add(cat)
+                    _record_system_alert(
+                        ctx,
+                        "usage_gap",
+                        "knowledge",
+                        "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+                        detail=f"涉及目录：{cat}；请在知识库补充对应说明文档，补充后 AI 即可自动查询答复。",
+                        contact_id=contact_id,
+                    )
+            elif isinstance(res_body, list) and len(res_body) == 0:
+                empty_search_calls += 1
+                if tname == "search_wiki" and not ctx.workspace.wiki_docs(actor="agent"):
+                    round_catalog_empty = True
+                    if "wiki" not in reported_empty_catalogs:
+                        reported_empty_catalogs.add("wiki")
+                        _record_system_alert(
+                            ctx,
+                            "usage_gap",
+                            "knowledge",
+                            "AI 员工接待时查询知识库，但当前工作区暂无可供 AI 阅读的知识库文档",
+                            detail="请前往知识库添加业务说明文档（或确认现有文档未全部设为仅内部可见），补充后 AI 即可自动查询答复。",
+                            contact_id=contact_id,
+                        )
+            elif isinstance(res_body, dict) and res_body.get("total") == 0:
+                empty_search_calls += 1
         called_names = {c["function"]["name"] for c in normalized_calls}
         if has_voice_profile and not voice_refreshed and (called_names & _VOICE_REFRESH_TOOLS):
             voice_refreshed = True
             msgs.append({"role": "system", "content": post_tool_voice_reminder(ctx.workspace.preset)})
+        if round_catalog_empty and require_send and not catalog_empty_nudged:
+            catalog_empty_nudged = True
+            msgs.append({"role": "system", "content": _CATALOG_EMPTY_REMINDER})
+        elif (
+            require_send
+            and not repeated_search_nudged
+            and (empty_search_calls >= 2 or search_calls_seen >= 3)
+            and bool(called_names & _SEARCH_LOOP_TOOLS)
+        ):
+            repeated_search_nudged = True
+            msgs.append({"role": "system", "content": _REPEATED_SEARCH_REMINDER})
         if (
             MAX_TOOL_ROUNDS >= 3
             and tool_rounds == MAX_TOOL_ROUNDS - 1
@@ -1191,6 +1315,8 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
         log.warning("AI 回复失败：%s", type(e).__name__)
+        category, summary, detail = _classify_turn_error(e, error)
+        _record_system_alert(ctx, category, "auto_reply", summary, detail=detail, contact_id=contact_id)
         if ctx.turn_current():
             _event(ctx, contact_id, f"AI 回复出错：{error}", {"event": "error", "error": error})
         return {"ok": False, "error": error}

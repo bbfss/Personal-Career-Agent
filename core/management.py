@@ -553,7 +553,18 @@ def categories(ws):
     return [dict(id=n, name=n) for n in names]
 
 
-def write_wiki(s, doc, changes, receipt_path=None, body=None):
+def _wiki_actor_label(request: Request, s) -> str:
+    remote = request.scope.get("extensions", {}).get("pca.remote") if hasattr(request, "scope") else None
+    if isinstance(remote, dict):
+        label = str(remote.get("label") or remote.get("client_label") or "").strip()
+        if label:
+            return label
+    device = getattr(s, "device", None)
+    name = str(getattr(device, "name", "") or "").strip()
+    return name or "本机"
+
+
+def write_wiki(s, doc, changes, receipt_path=None, body=None, *, action: str = "update", actor: str = "本机"):
     if (
         "category" in changes
         and changes["category"]
@@ -572,41 +583,63 @@ def write_wiki(s, doc, changes, receipt_path=None, body=None):
     writes = [(doc.path, text)]
     save_receipt(writes, receipt_path, body, result)
     commit(s.ws.root, writes)
-    s.store.publish(dict(type="wiki", path=result["path"]))
+    is_private = doc.meta.get("agent_access") is False
+    if hasattr(s.store, "add_wiki_change"):
+        s.store.add_wiki_change(
+            action,
+            result["path"],
+            title=str(result.get("title") or ""),
+            actor=actor,
+            is_private=is_private,
+        )
+    ev = dict(type="wiki", path=result["path"], action=action, actor=actor)
+    if not is_private:
+        ev["title"] = str(result.get("title") or "")
+    s.store.publish(ev)
     return result
 
 
 @router.post("/wiki/doc")
 def create_doc(request: Request, body: CreateDoc):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         path, previous = receipt(s.ws, "wiki", body)
         if previous:
             return previous
         doc = Doc(safe_path(s.ws, uuid4().hex + ".md", write=True))
-        return write_wiki(s, doc, body.model_dump(exclude={"request_id"}), path, body)
+        return write_wiki(s, doc, body.model_dump(exclude={"request_id"}), path, body, action="create", actor=actor)
 
 
 @router.put("/wiki/doc")
 def update_doc(request: Request, body: UpdateDoc):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         doc = wiki_doc(s.ws, body.path, write=True)
         check(body.revision, revision(doc.path))
-        return write_wiki(s, doc, body.model_dump(exclude={"revision", "path"}, exclude_unset=True))
+        return write_wiki(s, doc, body.model_dump(exclude={"revision", "path"}, exclude_unset=True), action="update", actor=actor)
 
 
 @router.delete("/wiki/doc")
 def delete_doc(request: Request, path: str, rev: str):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     with s.ws.transaction():
         doc = wiki_doc(s.ws, path, write=True)
         check(rev, revision(doc.path))
         rel = doc.path.relative_to(s.ws.wiki_dir).as_posix()
+        title = str(doc.meta.get("title") or doc.path.stem)
+        is_private = doc.meta.get("agent_access") is False
         trash = local_path(s.ws.root, Path(".trash") / uuid4().hex / rel)
         trash.parent.mkdir(parents=True, exist_ok=True)
         doc.path.replace(trash)
-        s.store.publish(dict(type="wiki", path=rel, deleted=True))
+        if hasattr(s.store, "add_wiki_change"):
+            s.store.add_wiki_change("delete", rel, title=title, actor=actor, is_private=is_private)
+        ev = dict(type="wiki", path=rel, action="delete", actor=actor, deleted=True)
+        if not is_private:
+            ev["title"] = title
+        s.store.publish(ev)
         return dict(ok=True, path=rel)
 
 
