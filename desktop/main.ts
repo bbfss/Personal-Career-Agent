@@ -3,7 +3,6 @@
 import {
   app,
   BrowserWindow,
-  desktopCapturer,
   dialog,
   ipcMain,
   Menu,
@@ -388,18 +387,9 @@ const MAC_PERMISSION_ITEMS = [
   needsRestart: boolean;
 }>;
 
-/**
- * 本次运行内已经请求过系统提示的项，避免同一次会话里反复点「授权」把同样的提示 / 设置页再弹一遍。
- * 注意：辅助功能的原生提示与自动化的 AppleEvent 弹窗在系统侧本身也有记忆（拒绝后不再弹），
- * 这不等于「重启后也一定不弹」——辅助功能在应用升级、签名或注册信息变化后系统会重新提示，
- * 所以真正的门控是「当前状态是否已授权」+「本次是否已请求」，重启后需要时允许再请求一次。
- */
-const macNativePrompted = new Set<string>();
-
 function checkAccessibilityPermission(prompt = false): boolean {
   if (process.platform !== "darwin") return true;
   try {
-    // prompt = true：由系统弹出「ServiceAgent 想控制这台电脑」提示并登记到系统设置（不会顺带打开系统设置）
     return systemPreferences.isTrustedAccessibilityClient(prompt);
   } catch {
     return true;
@@ -413,17 +403,6 @@ function checkScreenCapturePermission(): boolean {
   } catch {
     return false;
   }
-}
-
-/** 录屏没有用户可点的授权弹窗：真正发起一次屏幕采集请求，系统会把本应用登记到录屏列表。 */
-async function requestScreenCaptureRegistration(): Promise<boolean> {
-  try {
-    // 只用来触发系统登记，结果直接丢弃，不落盘、不外传
-    await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false });
-  } catch {
-    /* 未登记或不可用时忽略，以系统状态为准 */
-  }
-  return checkScreenCapturePermission();
 }
 
 /** 自动化（Apple Events）：对应用真正会控制的微信与 System Events 各发一条只读查询，触发系统「允许/不允许」 */
@@ -836,11 +815,9 @@ interface PermissionRequestResult {
 
 /**
  * 「授权」按钮入口：
- * - 自动化：每个在运行的目标发一条无副作用查询 → 未拒绝时由系统弹「允许/不允许」，用户点允许即授权、可直接进入下一项；
- *   曾拒绝过（-1743，系统不再弹）→ 自动跳转到自动化设置页；
- * - 辅助功能：先触发系统登记（AXIsProcessTrustedWithOptions），同时自动跳转到辅助功能设置页；
- * - 录屏：先以 desktopCapturer 发起采集请求完成系统登记，同时自动跳转到录屏设置页；
- * - 凡是跳转到系统设置面板的情况，均由调用方同步弹出底部置顶拖框浮条，方便直接开关或拖拽授权。
+ * - 自动化：发一条无副作用 AppleEvent 查询 → 系统弹带「允许/不允许」的原生弹窗，点允许即生效；曾拒绝则跳自动化设置页；
+ * - 辅助功能 / 录屏与系统录音：macOS 的系统弹窗无「允许」按钮（只有打开设置/拒绝），直接跳转到对应系统设置栏目，
+ *   并同步弹出可拖拽浮条，拖入列表即完成登记与授权，避免叠出多余系统弹窗干扰。
  */
 async function requestMacPermission(target: DesktopPermissionTarget): Promise<PermissionRequestResult> {
   const spec = MAC_PERMISSION_ITEMS.find((i) => i.settingsTarget === target);
@@ -857,20 +834,6 @@ async function requestMacPermission(target: DesktopPermissionTarget): Promise<Pe
     nativePrompted = probes.some((p) => p.answered || p.denied);
     // 用户点了允许：这一轮就已经是已授权，不必再开设置
     if (probes.some((p) => p.answered) && !probes.some((p) => p.denied)) needSettings = false;
-    macNativePrompted.add(spec.key);
-  } else if (spec.key === "accessibility") {
-    if (!macNativePrompted.has(spec.key)) {
-      checkAccessibilityPermission(true);
-      macNativePrompted.add(spec.key);
-      nativePrompted = true;
-    }
-    // macOS 辅助功能无法在弹窗内直接授权，必须打开「系统设置 → 辅助功能」由用户开开关或拖入应用
-    needSettings = true;
-  // 录屏没有用户可点的授权弹窗：真发一次屏幕采集请求，让系统把本应用登记到录屏列表并直达设置页
-  } else if (spec.key === "screen_recording") {
-    await requestScreenCaptureRegistration();
-    nativePrompted = true;
-    needSettings = true;
   }
 
   let openedSettings = false;
@@ -885,20 +848,26 @@ async function requestMacPermission(target: DesktopPermissionTarget): Promise<Pe
   return { nativePrompted, openedSettings, granted: spec.granted() };
 }
 
-/** 在当前屏幕底部居中展示 macOS 置顶拖框浮条（不抢系统设置焦点），并同步对准目标权限栏目 */
+/** 在视线顺手的屏幕中下部展示 macOS 置顶拖框浮条（不抢系统设置焦点、不贴死高屏最底边） */
 async function showPermissionHelperWindow(effectiveTarget: DesktopPermissionTarget): Promise<void> {
   if (process.platform !== "darwin") return;
   setPermHelperTarget(effectiveTarget);
 
   const width = 400;
   const height = 108;
-  const anchorPoint =
-    win && !win.isDestroyed()
-      ? { x: win.getBounds().x + Math.round(win.getBounds().width / 2), y: win.getBounds().y + 100 }
-      : screen.getCursorScreenPoint();
+  const winBounds = win && !win.isDestroyed() ? win.getBounds() : null;
+  const anchorPoint = winBounds
+    ? { x: winBounds.x + Math.round(winBounds.width / 2), y: winBounds.y + Math.round(winBounds.height / 2) }
+    : screen.getCursorScreenPoint();
   const workArea = screen.getDisplayNearestPoint(anchorPoint).workArea;
-  const x = workArea.x + Math.max(16, Math.round((workArea.width - width) / 2));
-  const y = workArea.y + Math.max(16, workArea.height - height - 24);
+  const idealX = winBounds
+    ? winBounds.x + Math.round((winBounds.width - width) / 2)
+    : workArea.x + Math.round((workArea.width - width) / 2);
+  const idealY = winBounds
+    ? winBounds.y + Math.round(winBounds.height * 0.78)
+    : workArea.y + Math.round(workArea.height * 0.68);
+  const x = Math.min(Math.max(workArea.x + 16, idealX), workArea.x + workArea.width - width - 16);
+  const y = Math.min(Math.max(workArea.y + 48, idealY), workArea.y + workArea.height - height - 88);
 
   if (!permHelperWin || permHelperWin.isDestroyed()) {
     const helperHtml = path.join(__dirname, "..", "permission-helper.html");
