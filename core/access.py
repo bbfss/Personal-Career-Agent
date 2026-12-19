@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -20,6 +21,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from time import time
 from typing import Literal
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -443,7 +445,7 @@ def is_media_path(path: str) -> bool:
 def tunnel_forbidden(path):
     path = path.rstrip("/")
     return (any(path == prefix or path.startswith(prefix + "/")
-                for prefix in ("/api/peers", "/api/account", "/api/fleet", "/api/tunnel"))
+                for prefix in ("/api/peers", "/api/account", "/api/fleet", "/api/tunnel", "/api/ssh-tunnels"))
             or path.startswith("/api/auth/pair") or path == OAUTH_CALLBACK
             or re.fullmatch(r"/api/channels/[^/]+/webhook", path) is not None)
 
@@ -606,25 +608,351 @@ def info(request: Request, response: Response):
 
 
 class Network(BaseModel):
-    lan: bool
+    lan: bool | None = None
+    direct_urls: list[str] | None = None
+    tailscale_serve: bool | None = None
 
 
-def lan_addresses() -> list[str]:
-    """本机局域网 IPv4 地址（不发包：UDP connect 只选路由）。"""
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_LINK_LOCAL_NET = ipaddress.ip_network("169.254.0.0/16")
+_VIRTUAL_IFACE_RE = re.compile(
+    r"^(docker|br-|veth|virbr|vmnet|vboxnet|vEthernet|podman|cni|flannel|cali|lxcbr|lxdbr|bridge[1-9]\d\d)",
+    re.IGNORECASE,
+)
+
+
+def is_tailscale_ipv4(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+        return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
+    except ValueError:
+        return False
+
+
+def is_private_lan_ipv4(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+        return (
+            isinstance(ip, ipaddress.IPv4Address)
+            and ip.is_private
+            and not ip.is_loopback
+            and ip not in _LINK_LOCAL_NET
+            and ip not in _CGNAT_NET
+        )
+    except ValueError:
+        return False
+
+
+def normalize_direct_url(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text or len(text) > 512 or any(ch.isspace() for ch in text):
+        raise ValueError("直连地址格式无效")
+    if "://" not in text:
+        text = "https://" + text
+    parts = urlsplit(text)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("直连地址必须使用 http:// 或 https://")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("直连地址不能包含账号密码、查询参数或锚点")
+    host = parts.hostname.lower().strip("[]")
+    if host in {"localhost", "0.0.0.0", "::"} or host.endswith(".localhost"):
+        raise ValueError("直连地址不能使用本机回环地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_unspecified:
+            raise ValueError("直连地址不能使用本机回环地址")
+    except ValueError as exc:
+        if str(exc).startswith("直连地址"):
+            raise
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("直连地址端口无效") from exc
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not ((parts.scheme == "http" and port == 80) or (parts.scheme == "https" and port == 443)):
+        netloc = f"{netloc}:{port}"
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme}://{netloc}{path}"
+
+
+def _host_ipv4_addresses() -> list[str]:
+    """发现本机非回环 IPv4 地址（尽量过滤容器/虚拟网卡；纯标准库兜底）。"""
     found: list[str] = []
+
+    def add(addr: str) -> None:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return
+        if isinstance(ip, ipaddress.IPv4Address) and not ip.is_loopback and ip not in _LINK_LOCAL_NET:
+            s = str(ip)
+            if s not in found:
+                found.append(s)
+
     try:
         with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as s:
             s.connect(("10.255.255.255", 1))
-            found.append(s.getsockname()[0])
+            add(s.getsockname()[0])
     except OSError:
         pass
+
+    # Linux 优先使用 `ip -o -4 addr show up` 过滤 docker/veth 等虚拟接口，失败则回退到 gethostbyname_ex
+    if platform.system() == "Linux" and shutil.which("ip"):
+        try:
+            res = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show", "up"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        iface = parts[1].rstrip(":")
+                        if iface == "lo" or _VIRTUAL_IFACE_RE.match(iface):
+                            continue
+                        add(parts[3].split("/", 1)[0])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     try:
         for addr in socket.gethostbyname_ex(socket.gethostname())[2]:
-            if addr not in found:
-                found.append(addr)
+            add(addr)
     except OSError:
         pass
-    return [a for a in found if not ipaddress.ip_address(a).is_loopback]
+    return found
+
+
+def lan_addresses() -> list[str]:
+    """本机局域网私有 IPv4 地址（排除回环、链路本地与 Tailscale/CGNAT 地址）。"""
+    all_ips = _host_ipv4_addresses()
+    private_lan = [a for a in all_ips if is_private_lan_ipv4(a)]
+    if private_lan:
+        return private_lan
+    return [a for a in all_ips if not is_tailscale_ipv4(a)]
+
+
+def _tailscale_executable() -> str | None:
+    return shutil.which("tailscale.exe" if platform.system() == "Windows" else "tailscale")
+
+
+def _serve_targets_local_port(proxy_value: str, local_port: int) -> bool:
+    raw = str(proxy_value or "").strip()
+    if not raw:
+        return False
+    if raw.isdigit():
+        return int(raw) == local_port
+    if "://" not in raw:
+        raw = "http://" + raw
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower().strip("[]")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return port == local_port and host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
+
+
+def _parse_tailscale_serve_url(raw_json: str, local_port: int, magic_dns: str | None) -> str | None:
+    try:
+        data = json.loads(raw_json or "null")
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    web = data.get("Web")
+    if not isinstance(web, dict):
+        return None
+    for host_port, site in web.items():
+        if not isinstance(site, dict):
+            continue
+        handlers = site.get("Handlers")
+        if not isinstance(handlers, dict):
+            continue
+        root = handlers.get("/")
+        if not isinstance(root, dict):
+            continue
+        proxy = root.get("Proxy")
+        if not isinstance(proxy, str) or not _serve_targets_local_port(proxy, local_port):
+            continue
+        host, sep, port_str = str(host_port).rpartition(":")
+        host = (host if sep else (magic_dns or "")).rstrip(".")
+        if not host:
+            continue
+        if sep and port_str.isdigit() and int(port_str) != 443:
+            return f"https://{host}:{int(port_str)}"
+        return f"https://{host}"
+    return None
+
+
+def detect_tailscale(local_port: int = 8787) -> dict:
+    """检测本机 Tailscale 状态、Tailnet IPv4、MagicDNS 与 Tailscale Serve HTTPS 映射。"""
+    empty = {
+        "installed": False,
+        "running": False,
+        "magic_dns": None,
+        "ips": [],
+        "https_enabled": False,
+        "serve_active": False,
+        "serve_url": None,
+    }
+    exe = _tailscale_executable()
+    if not exe:
+        return empty
+    info = {**empty, "installed": True}
+    try:
+        res = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=2.0, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, dict):
+                info["running"] = parsed.get("BackendState") == "Running"
+                self_node = parsed.get("Self") if isinstance(parsed.get("Self"), dict) else {}
+                dns = str(self_node.get("DNSName") or "").strip().rstrip(".")
+                info["magic_dns"] = dns or None
+                raw_ips = self_node.get("TailscaleIPs")
+                if isinstance(raw_ips, list):
+                    info["ips"] = [str(ip) for ip in raw_ips if isinstance(ip, str) and is_tailscale_ipv4(ip)]
+                cap_map = self_node.get("CapMap")
+                if isinstance(cap_map, dict):
+                    info["https_enabled"] = "https" in cap_map
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return info
+
+    if info["running"]:
+        try:
+            serve_res = subprocess.run(
+                [exe, "serve", "status", "--json"], capture_output=True, text=True, timeout=2.0, check=False
+            )
+            if serve_res.returncode == 0 and serve_res.stdout.strip():
+                serve_url = _parse_tailscale_serve_url(serve_res.stdout, local_port, info["magic_dns"])
+                if serve_url:
+                    info["serve_active"] = True
+                    info["serve_url"] = serve_url
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return info
+
+
+def set_tailscale_serve(enabled: bool, local_port: int, serve_port: int = 443) -> dict:
+    exe = _tailscale_executable()
+    if not exe:
+        raise HTTPException(400, "未检测到 Tailscale，请先在本机安装并登录 Tailscale")
+    ts = detect_tailscale(local_port)
+    if enabled:
+        if not ts["running"]:
+            raise HTTPException(400, "Tailscale 未运行或未登录，请先启动 Tailscale")
+        if not ts["magic_dns"]:
+            raise HTTPException(400, "未获取到 Tailscale MagicDNS 域名，请在 Tailscale 控制台开启 MagicDNS")
+        args = [exe, "serve", "--bg", f"--https={serve_port}", f"http://127.0.0.1:{local_port}"]
+    else:
+        args = [exe, "serve", f"--https={serve_port}", "--set-path=/", "off"]
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=10.0, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HTTPException(500, f"执行 Tailscale Serve 失败：{exc}") from exc
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        if not enabled and "handler does not exist" in err.lower():
+            return detect_tailscale(local_port)
+        if any(tok in err.lower() for tok in ("permission denied", "access denied", "must be root", "operator")):
+            raise HTTPException(403, "当前用户无权配置 Tailscale Serve，请运行 sudo tailscale set --operator=$USER")
+        if "https" in err.lower() and "enable" in err.lower():
+            raise HTTPException(400, "请在 Tailscale 后台开启 HTTPS Certificates 后再试")
+        raise HTTPException(400, f"Tailscale Serve 配置失败：{err or '未知错误'}")
+    return detect_tailscale(local_port)
+
+
+def read_network_config(path: Path) -> dict:
+    data = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+    raw_direct = data.get("direct_urls") if isinstance(data.get("direct_urls"), list) else []
+    direct_urls: list[str] = []
+    for item in raw_direct:
+        if isinstance(item, str):
+            try:
+                norm = normalize_direct_url(item)
+                if norm not in direct_urls:
+                    direct_urls.append(norm)
+            except ValueError:
+                continue
+    return {
+        "lan": bool(data.get("lan", False)),
+        "direct_urls": direct_urls,
+        "tailscale_serve": bool(data.get("tailscale_serve", False)),
+    }
+
+
+def _env_direct_urls() -> list[str]:
+    raw = ",".join(
+        v for v in (os.environ.get("PCA_DIRECT_URLS", ""), os.environ.get("PCA_PUBLIC_URL", "")) if v.strip()
+    )
+    out: list[str] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            norm = normalize_direct_url(part)
+            if norm not in out:
+                out.append(norm)
+        except ValueError:
+            continue
+    return out
+
+
+def build_network_state(directory: Path, port: int, *, listening: bool) -> dict:
+    cfg = read_network_config(directory / "network.json")
+    lan_ips = lan_addresses()
+    ts = detect_tailscale(port)
+    direct_urls = list(cfg["direct_urls"])
+    for env_url in _env_direct_urls():
+        if env_url not in direct_urls:
+            direct_urls.append(env_url)
+
+    endpoints: list[dict] = []
+    seen_urls: set[str] = set()
+
+    def add_ep(kind: str, url: str, label: str) -> None:
+        if url in seen_urls:
+            return
+        seen_urls.add(url)
+        endpoints.append({"kind": kind, "url": url, "label": label, "https": url.startswith("https://")})
+
+    if listening:
+        for ip in lan_ips:
+            add_ep("lan", f"http://{ip}:{port}", "局域网")
+    if ts["serve_active"] and ts["serve_url"]:
+        add_ep("tailscale", ts["serve_url"], "Tailscale HTTPS")
+    if listening:
+        ts_ips = list(ts["ips"])
+        for ip in _host_ipv4_addresses():
+            if is_tailscale_ipv4(ip) and ip not in ts_ips:
+                ts_ips.append(ip)
+        for ip in ts_ips:
+            add_ep("tailscale", f"http://{ip}:{port}", "Tailscale")
+    for u in direct_urls:
+        add_ep("direct", u, "公网直连" if u.startswith("https://") else "直连地址")
+
+    addresses = [f"http://{a}:{port}" for a in lan_ips]
+    for ep in endpoints:
+        if ep["url"] not in addresses:
+            addresses.append(ep["url"])
+
+    return {
+        "lan": cfg["lan"],
+        "listening": listening,
+        "port": port,
+        "addresses": addresses,
+        "direct_urls": cfg["direct_urls"],
+        "tailscale": ts,
+        "endpoints": endpoints,
+        "route_hints": [{"kind": ep["kind"], "url": ep["url"]} for ep in endpoints],
+    }
 
 
 def network_path(request: Request) -> Path:
@@ -633,21 +961,50 @@ def network_path(request: Request) -> Path:
 
 @router.get("/api/env/network")
 def network(request: Request):
-    """局域网访问：lan 为设置值，listening 为当前进程是否真的对外监听（改设置后需重启服务）。"""
-    path, port = network_path(request), request.url.port or 8787
-    lan = json.loads(path.read_text()).get("lan", False) if path.exists() else False
+    """局域网、Tailscale 与自定义直连地址状态。"""
+    port = request.url.port or int(os.environ.get("PORT", "8787"))
     host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
     listening = host not in {"127.0.0.1", "::1", "localhost", ""}
-    return {"lan": lan, "listening": listening, "port": port,
-            "addresses": [f"http://{a}:{port}" for a in lan_addresses()]}
+    state = build_network_state(request.app.state.pca.access.path.parent, port, listening=listening)
+    return {
+        "lan": state["lan"],
+        "listening": state["listening"],
+        "port": state["port"],
+        "addresses": state["addresses"],
+        "direct_urls": state["direct_urls"],
+        "tailscale": state["tailscale"],
+        "endpoints": state["endpoints"],
+    }
 
 
 @router.put("/api/env/network")
 def set_network(body: Network, request: Request):
     path = network_path(request)
+    cfg = read_network_config(path)
+    if body.lan is not None:
+        cfg["lan"] = body.lan
+    if body.direct_urls is not None:
+        normalized: list[str] = []
+        for raw in body.direct_urls:
+            try:
+                u = normalize_direct_url(raw)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if u not in normalized:
+                normalized.append(u)
+        if len(normalized) > 8:
+            raise HTTPException(400, "最多配置 8 个直连地址")
+        cfg["direct_urls"] = normalized
+    if body.tailscale_serve is not None:
+        port = request.url.port or int(os.environ.get("PORT", "8787"))
+        set_tailscale_serve(body.tailscale_serve, port)
+        cfg["tailscale_serve"] = body.tailscale_serve
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"lan": body.lan}))
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+    connector = getattr(request.app.state.pca, "connector", None)
+    if connector is not None and hasattr(connector, "schedule_register"):
+        connector.schedule_register()
     return network(request)
 
 

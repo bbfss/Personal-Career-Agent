@@ -120,6 +120,7 @@ export interface CloudDevice {
   platform: string;
   capabilities: string[];
   route_hints: RouteHint[];
+  active_route?: { kind: "lan" | "tailscale" | "direct" | "connect"; url: string } | null;
   online: boolean;
   last_seen_at: number;
   key_changed_at?: number | null;
