@@ -1,5 +1,6 @@
-import { Monitor, ShieldCheck, Smartphone } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronLeft, ChevronRight, Monitor, ShieldCheck, Smartphone } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   approveEnrollRequest,
   denyEnrollRequest,
@@ -36,6 +37,12 @@ function rememberLabel(pub: string, name: string) {
 
 const PLATFORM_TEXT: Record<string, string> = { mac: "Mac", windows: "Windows", linux: "Linux", ios: "iPhone", android: "Android", web: "网页" };
 const platformText = (p: string) => PLATFORM_TEXT[p] ?? p;
+function placeText(loc: EnrollRequest["location"]): string {
+  const country = loc?.country && /^[A-Z]{2}$/.test(loc.country)
+    ? new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(loc.country)
+    : loc?.country;
+  return [country, loc?.region, loc?.city].filter(Boolean).join(" · ");
+}
 export const requestIcon = (r: EnrollRequest) => (r.kind === "client" && /ios|android|iphone/i.test(r.platform + r.name) ? <Smartphone /> : <Monitor />);
 
 function useSecondsLeft(until?: number) {
@@ -138,10 +145,7 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
     }
   };
   const loc = request.location;
-  const country = loc?.country && /^[A-Z]{2}$/.test(loc.country)
-    ? new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(loc.country)
-    : loc?.country;
-  const place = [country, loc?.region, loc?.city].filter(Boolean).join(" · ");
+  const place = placeText(loc);
   return (
     <Modal
       open
@@ -326,30 +330,111 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
   );
 }
 
-// ---------------------------------------------------------------- 顶部提示条
+// ---------------------------------------------------------------- 右上角审批卡片
+
+const LEAVE_MS = 140;
 
 export default function ApprovalBanner() {
   const st = useEnrollState();
   const [open, setOpen] = useState<EnrollRequest | null>(null);
-  const first = st.incoming[0];
-  // 弹窗打开期间请求可能被别的设备处理掉：以最新列表为准
+  const [index, setIndex] = useState(0);
+  const [snoozed, setSnoozed] = useState<ReadonlySet<string>>(() => new Set());
+  const [leaving, setLeaving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const card = useRef<HTMLDivElement>(null);
+  const list = st.incoming;
+  const i = Math.min(index, Math.max(0, list.length - 1));
+  const current = list[i];
+  const left = useSecondsLeft(current?.expires_at);
+  // 「稍后」只收起已看过的请求；新请求到达时重新展开
+  const expanded = !open && list.some((r) => !snoozed.has(r.id));
   const waiting = st.phase === "waiting" && !isControlOnly() && !/^#\/account(?:\/|$)/.test(location.hash);
-  if (!first && !waiting && !open) return null;
+  const later = useCallback(() => {
+    setLeaving(true);
+    setTimeout(() => {
+      setSnoozed(new Set(list.map((r) => r.id)));
+      setLeaving(false);
+    }, LEAVE_MS);
+  }, [list]);
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const at = document.activeElement;
+      if (at && at !== document.body && !card.current?.contains(at)) return;
+      e.preventDefault();
+      later();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [expanded, later]);
+  const deny = async () => {
+    if (!current) return;
+    setBusy(true);
+    try {
+      await denyEnrollRequest(current.id);
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!current && !waiting && !open) return null;
+  const place = current ? placeText(current.location) : "";
   return (
     <>
-      {first ? (
-        <div role="status" className="app-drag titlebar-end flex min-h-9 shrink-0 items-center justify-center gap-2 bg-primary-soft px-3 py-1.5 text-2xs font-medium text-fg">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
-          <span className="truncate">{st.incoming.length === 1 ? `「${first.name}」请求加入你的设备` : `${st.incoming.length} 台设备请求加入`}</span>
-          <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => setOpen(first)}>{st.incoming.length === 1 ? "批准" : "查看"}</button>
-        </div>
-      ) : waiting ? (
-        <div role="status" className="app-drag titlebar-end flex min-h-9 shrink-0 items-center justify-center gap-2 bg-warn-soft px-3 py-1.5 text-2xs font-medium text-warn">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span className="truncate">本机等待加入信任组</span>
-          <a className="shrink-0 underline underline-offset-2" href={href("account")}>查看进度</a>
-        </div>
-      ) : null}
+      {createPortal(
+        current && expanded ? (
+          <div
+            ref={card}
+            role="dialog"
+            aria-modal="false"
+            aria-labelledby="approval-pop-title"
+            className={cx("corner-pop glass-pop w-[min(340px,calc(100vw-24px))] rounded-xl p-3", leaving ? "corner-pop-out" : "corner-pop-in")}
+          >
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-primary" aria-hidden />
+              <h2 id="approval-pop-title" className="min-w-0 flex-1 truncate text-[13px] font-semibold">新设备请求登录</h2>
+              {list.length > 1 && (
+                <div className="flex shrink-0 items-center text-2xs tabular-nums text-muted">
+                  <button type="button" className="icon-btn h-6 w-6" aria-label="上一台" disabled={i === 0} onClick={() => setIndex(i - 1)}><ChevronLeft className="h-3.5 w-3.5" /></button>
+                  <span aria-label={`第 ${i + 1} 台，共 ${list.length} 台`}>{i + 1} / {list.length}</span>
+                  <button type="button" className="icon-btn h-6 w-6" aria-label="下一台" disabled={i === list.length - 1} onClick={() => setIndex(i + 1)}><ChevronRight className="h-3.5 w-3.5" /></button>
+                </div>
+              )}
+            </div>
+            <div className="mt-2.5 flex items-center gap-3 [&>svg]:h-5 [&>svg]:w-5 [&>svg]:shrink-0 [&>svg]:text-muted">
+              {requestIcon(current)}
+              <div className="min-w-0">
+                <p className="truncate text-[13px] font-medium">{current.name}</p>
+                <p className="truncate text-2xs text-muted">
+                  {[platformText(current.platform), place && place + "附近", `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 后失效`].filter(Boolean).join(" · ")}
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 flex justify-end gap-1.5">
+              <button type="button" className="btn-ghost" onClick={later}>稍后</button>
+              <button type="button" className="btn-ghost" disabled={busy} onClick={() => void deny()}>{busy ? <Spinner /> : "拒绝"}</button>
+              <button type="button" className="btn-primary" disabled={!left || busy} onClick={() => setOpen(current)}>批准</button>
+            </div>
+          </div>
+        ) : current && !open ? (
+          <button type="button" className="corner-pop corner-pop-in glass-pop flex items-center gap-1.5 rounded-full px-3 py-1.5 text-2xs font-medium" onClick={() => setSnoozed(new Set())}>
+            <ShieldCheck className="h-3.5 w-3.5 text-primary" aria-hidden />
+            {list.length} 台设备待批准
+          </button>
+        ) : !current && waiting ? (
+          <div role="status" className="corner-pop corner-pop-in glass-pop flex items-center gap-1.5 rounded-full px-3 py-1.5 text-2xs font-medium">
+            <ShieldCheck className="h-3.5 w-3.5 text-warn" aria-hidden />
+            本机等待加入信任组
+            <a className="ml-1 text-primary underline-offset-2 hover:underline" href={href("account")}>查看进度</a>
+          </div>
+        ) : null,
+        document.body,
+      )}
+      {current && !open && (
+        <span role="status" className="sr-only">{`${list.length} 台设备请求登录`}</span>
+      )}
       <ApprovalModal request={open} onClose={() => setOpen(null)} />
     </>
   );

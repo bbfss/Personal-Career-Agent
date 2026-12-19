@@ -275,7 +275,10 @@ describe("macOS & Windows safe areas", () => {
   it("marks every header that can touch the window's top-right corner", () => {
     expect(src("App.tsx")).toContain('className="page-tabs app-drag titlebar-end');
     expect(src("App.tsx").match(/app-drag titlebar-end flex h-8|app-drag titlebar-end flex min-h-8/g)).toHaveLength(3);
-    expect(src("components/ApprovalBanner.tsx").match(/app-drag titlebar-end/g)).toHaveLength(2);
+    // 新设备审批改为右上角浮层：不再占顶栏，浮层落在标题栏高度之下，避开窗口按钮
+    expect(src("components/ApprovalBanner.tsx")).not.toContain("app-drag titlebar-end");
+    expect(src("components/ApprovalBanner.tsx")).toContain('"corner-pop glass-pop');
+    expect(css).toContain("top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);");
     expect(src("pages/Chat.tsx")).toContain('cx("chat-header app-drag", !(profileOpen && docked) && "titlebar-end"');
     expect(src("pages/Profile.tsx")).toContain('onClose && "titlebar-end"');
     expect(src("pages/Contacts.tsx")).toContain('!(detail && docked) && "titlebar-end"');
