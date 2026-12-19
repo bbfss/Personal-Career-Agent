@@ -31,8 +31,9 @@ const KIND_OF: Record<string, ColKind> = { string: "text", int: "number", number
 export const colKind = (f: FieldSpec): ColKind => KIND_OF[fieldKind(f)] ?? "text";
 export const KIND_ICON: Record<ColKind, LucideIcon> = { text: Type, number: Hash, date: Calendar, enum: CircleDot, list: Tags, bool: SquareCheck };
 const DEFAULT_WIDTH: Record<ColKind, number> = { text: 144, number: 96, date: 116, enum: 120, list: 180, bool: 80 };
+const FORMAT_WIDTH: Partial<Record<string, number>> = { currency: 140, progress: 144, rating: 124, url: 180 };
 export const colWidth = (col: DataCol, widths: Readonly<Record<string, number>>, primaryKey?: string) =>
-  widths[col.key] ?? col.defaultWidth ?? (col.key === primaryKey ? 220 : Math.max(DEFAULT_WIDTH[col.kind], Math.min(220, col.label.length * 14 + 40)));
+  widths[col.key] ?? col.defaultWidth ?? (col.key === primaryKey ? 220 : Math.max(FORMAT_WIDTH[col.spec?.format ?? ""] ?? DEFAULT_WIDTH[col.kind], Math.min(220, col.label.length * 14 + 40)));
 export const Cell = RichCell;
 
 const CHECK_W = 40, TRAIL_W = 44, CARD_H = 64, OVERSCAN = 12;
