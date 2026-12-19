@@ -261,8 +261,14 @@ function SignOutButton() {
 
 // ---------------------------------------------------------------- 登录（账号页也复用）
 
-type OAuthId = Exclude<ProviderId, "email">;
+export type OAuthId = Exclude<ProviderId, "email">;
 const OAUTH_ORDER: OAuthId[] = ["wechat", "qq", "google"];
+
+/** 发起第三方登录或绑定；云端网页跨域往返后回到当前地址 */
+export async function startOAuth(id: OAuthId, intent: "login" | "link") {
+  if (isControlOnly()) writeKey("session", RETURN_KEY, location.hash);
+  await startOAuthLogin(id, intent);
+}
 
 function WeChatMark() {
   return (
@@ -415,10 +421,8 @@ export function OAuthButtons({ ids, intent }: { ids: OAuthId[]; intent: "login" 
   const [busy, setBusy] = useState<OAuthId | null>(null);
   const go = async (id: OAuthId) => {
     setBusy(id);
-    // 云端网页跨域往返后回到 #/account：记下原地址，登录后还原
-    if (isControlOnly()) writeKey("session", RETURN_KEY, location.hash);
     try {
-      await startOAuthLogin(id, intent);
+      await startOAuth(id, intent);
     } catch (e) {
       toast(accountError(e), "error");
     } finally {

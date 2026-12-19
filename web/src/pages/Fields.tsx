@@ -1,6 +1,6 @@
 // 工作区设置：通用设置里的业务信息（名称、业务说明），以及联系人档案表格里用的字段编辑与删除对话框
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, Network, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Network, Pencil, Plus, X } from "lucide-react";
 import {
   AI_ACCESS_LABEL, ApiError, errCode, errText, FIELD_KIND_LABEL, fieldKind, isEmptyValue, isSystemField, isUnconfirmed,
   optionChanges, optionsProblem, placementOf, requestIds, useDeviceConn, useScopedOnlineConns, useWorkspace, valueProblem,
@@ -8,6 +8,7 @@ import {
   type OptionRow, type OptionTone, type WorkspaceInfo,
 } from "../core";
 import { cx, DeviceBadge, Empty, FieldInput, Modal, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard } from "../ui";
+import { SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
 import { Field, FormRow } from "./Inbox";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -44,46 +45,98 @@ export function BusinessSettings() {
   const targets = scopedConns.length ? scopedConns : routeConn ? [routeConn] : [];
   const isMulti = targets.length > 1;
   return (
-    <section>
-      <h2>业务信息</h2>
+    <SettingsSection id="setting-business-info" title="业务信息">
       {!targets.length ? (
-        <LoadState status="offline" error={null} what="业务信息" onRetry={() => {}} />
-      ) : (
-        <div className={cx("flex flex-col", isMulti && "gap-4")}>
-          {targets.map((c) => (
-            <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
-          ))}
+        <div className="px-4 py-6">
+          <LoadState status="offline" error={null} what="业务信息" onRetry={() => {}} />
         </div>
+      ) : (
+        targets.map((c) => (
+          <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
+        ))
       )}
-    </section>
+    </SettingsSection>
   );
 }
+
+/** 搜索跳到「工作区名称 / 业务说明」时自动进入编辑 */
+const WORKSPACE_EDIT = "workspace-edit";
 
 function WorkspaceServerSection({ conn, showDevice }: { conn: DeviceConn; showDevice: boolean }) {
   const view = useWorkspace(conn.key);
   const readOnly = !conn.canOperate;
+  const canEdit = !!view.info && !view.legacy && !readOnly;
+  const [editing, setEditing] = useState(false);
+  const reveal = useSettingsRevealDisclosure(WORKSPACE_EDIT);
+  useEffect(() => {
+    if (reveal > 0 && canEdit) setEditing(true);
+  }, [reveal, canEdit]);
+  const retry = () => void conn.workspace.loadWorkspace();
+
+  if (!view.info) {
+    return (
+      <div className="flex flex-col gap-3 px-4 py-4">
+        {showDevice && <DeviceBadge name={conn.name} platform={conn.platform} />}
+        <LoadState status={view.status} error={view.error} what="业务信息" onRetry={retry} />
+      </div>
+    );
+  }
+  const info = view.info;
+  const name = info.name.trim();
+  const modules = view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无";
+  // 可编辑时目标 id 只挂在编辑表单上，避免搜索先定位到即将被替换的摘要
+  const staticId = (id: string) => (canEdit ? {} : { id, tabIndex: -1 });
+
   return (
-    <div className={cx("flex flex-col gap-5", showDevice && "rounded-xl border border-line bg-panel p-5")}>
-      {(showDevice || (view.info && (view.legacy || readOnly))) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {showDevice ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <span />}
-          {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
+    <div className="divide-y divide-line/55">
+      {editing && canEdit ? (
+        <div className="px-4 py-4">
+          <WorkspaceForm conn={conn} info={info} readOnly={false} onDone={() => setEditing(false)} />
+        </div>
+      ) : (
+        <div className="flex items-start gap-3 px-4 py-3.5">
+          <span
+            aria-hidden
+            className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary-soft text-[15px] font-semibold text-primary"
+          >
+            {name ? [...name][0].toUpperCase() : "?"}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <p {...staticId("setting-workspace-name")} className="min-w-0 scroll-mt-6 truncate text-sm font-medium text-fg outline-none">
+                {name || <span className="text-muted">未命名</span>}
+              </p>
+              {showDevice && <DeviceBadge name={conn.name} platform={conn.platform} />}
+              {view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />}
+            </div>
+            <p
+              {...staticId("setting-workspace-description")}
+              className={cx("mt-0.5 line-clamp-2 scroll-mt-6 break-words text-2xs leading-4 outline-none", info.description ? "text-muted" : "text-faint")}
+            >
+              {info.description || "未填写业务说明"}
+            </p>
+          </div>
+          {canEdit && (
+            <button type="button" className="btn-outline shrink-0" onClick={() => setEditing(true)}>
+              <Pencil className="h-3.5 w-3.5" aria-hidden />编辑
+            </button>
+          )}
         </div>
       )}
-      {view.info ? <>
-        {view.error && <LoadState status="error" error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
-        {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
-        <dl className="divide-y divide-line text-[13px]">
-            {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
-              <div key={k} className="flex items-center justify-between gap-3 py-2.5"><dt>{k}</dt><dd className="text-muted">{v}</dd></div>
-            ))}
-        </dl>
-      </> : <LoadState status={view.status} error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+      {view.error && (
+        <div className="px-4 py-3">
+          <LoadState status="error" error={view.error} what="业务信息" onRetry={retry} />
+        </div>
+      )}
+      <dl id="setting-workspace-modules" tabIndex={-1} className="flex scroll-mt-6 flex-wrap gap-x-6 gap-y-1 px-4 py-2.5 text-2xs outline-none">
+        <div className="flex gap-1.5"><dt className="text-muted">预设</dt><dd className="text-fg">{PRESET_LABEL[info.preset]}</dd></div>
+        <div className="flex gap-1.5"><dt className="text-muted">已启用模块</dt><dd className="text-fg">{modules}</dd></div>
+      </dl>
     </div>
   );
 }
 
-function WorkspaceForm({ conn, info, readOnly }: { conn: DeviceConn; info: WorkspaceInfo; readOnly: boolean }) {
+function WorkspaceForm({ conn, info, readOnly, onDone }: { conn: DeviceConn; info: WorkspaceInfo; readOnly: boolean; onDone?: () => void }) {
   const pick = ({ name, description }: WorkspaceInfo) => ({ name, description });
   const [base, setBase] = useState(info);
   const [draft, setDraft] = useState(() => pick(info));
@@ -112,6 +165,7 @@ function WorkspaceForm({ conn, info, readOnly }: { conn: DeviceConn; info: Works
       load(next);
       conn.workspace.applyWorkspace(next);
       toast("业务信息已保存", "ok");
+      onDone?.();
     } catch (error) {
       const conflict = errCode(error) === "REVISION_CONFLICT";
       if (conflict || isUnconfirmed(error)) await conn.workspace.loadWorkspace();
@@ -120,24 +174,34 @@ function WorkspaceForm({ conn, info, readOnly }: { conn: DeviceConn; info: Works
       setBusy(false);
     }
   };
+  const cancel = () => { setDraft(pick(base)); setErr(""); onDone?.(); };
   const counter = (n: number, max: number) => <span className={cx(n >= max && "text-warn")}>{n}/{max}</span>;
   return (
-    <form onSubmit={save} className="flex flex-col gap-4">
+    <form onSubmit={save} className="flex flex-col gap-3.5">
       <fieldset disabled={readOnly || busy} className="contents">
         {dirty && changed && <StaleNotice text="有新版本" onLoad={() => load(info)} onKeep={() => { setBase(info); setErr(""); }}>
           <p className="mt-1 break-words">{info.name || "未命名"}</p>
           {info.description && <p className="mt-0.5 break-words text-muted">{info.description}</p>}
         </StaleNotice>}
-        <FormRow label="名称" hint={counter(draft.name.length, NAME_MAX)}>
-          <input className="input" name="workspace-name" aria-label="名称" autoComplete="off" maxLength={NAME_MAX} value={draft.name}
-            onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-        </FormRow>
-        <FormRow label="业务说明" hint={counter(draft.description.length, DESCRIPTION_MAX)}>
-          <textarea className="input h-24 resize-none py-2" name="workspace-description" aria-label="业务说明" maxLength={DESCRIPTION_MAX} value={draft.description}
-            onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
-        </FormRow>
+        <div id="setting-workspace-name" tabIndex={-1} className="scroll-mt-6 outline-none">
+          <FormRow label="名称" hint={counter(draft.name.length, NAME_MAX)}>
+            <input className="input" name="workspace-name" aria-label="名称" autoComplete="off" autoFocus maxLength={NAME_MAX} value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+          </FormRow>
+        </div>
+        <div id="setting-workspace-description" tabIndex={-1} className="scroll-mt-6 outline-none">
+          <FormRow label="业务说明" hint={counter(draft.description.length, DESCRIPTION_MAX)}>
+            <textarea className="input h-20 resize-none py-2" name="workspace-description" aria-label="业务说明" maxLength={DESCRIPTION_MAX} value={draft.description}
+              onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+          </FormRow>
+        </div>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
-        {!readOnly && <button className="btn-primary self-start" disabled={!dirty || busy}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>}
+        {!readOnly && (
+          <div className="flex items-center justify-end gap-2">
+            {onDone && <button type="button" className="btn-ghost" onClick={cancel}>取消</button>}
+            <button type="submit" className="btn-primary" disabled={!dirty || busy}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>
+          </div>
+        )}
       </fieldset>
     </form>
   );

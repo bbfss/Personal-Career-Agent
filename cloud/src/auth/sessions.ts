@@ -119,7 +119,7 @@ export async function identityAccount(
       ...(!link
         ? [
             [
-              'INSERT INTO accounts VALUES(?,?,?,?,?)',
+              'INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)',
               account,
               email ?? i.provider,
               email,
@@ -156,7 +156,7 @@ export const accountFor = async (c: Ctx, id: string) =>
   (
     await c
       .get('db')
-      .rows('SELECT id,display_name,contact_email,created_at FROM accounts WHERE id=?', id)
+      .rows('SELECT id,display_name,contact_email,avatar,created_at FROM accounts WHERE id=?', id)
   )[0]
 export async function issue(
   c: Ctx,
@@ -212,6 +212,39 @@ export function sessions(app: App) {
         account_id,
       )
     return c.json({ account: await accountFor(c, account_id), identities })
+  })
+  app.patch('/api/cp/me', async (c) => {
+    const { account_id } = await session(c)
+    const body = await c.req.json<{ display_name?: unknown; avatar?: unknown }>().catch(() => ({} as Record<string, unknown>))
+    const sets: string[] = []
+    const params: unknown[] = []
+    if ('display_name' in body) {
+      if (typeof body.display_name !== 'string') fail('INVALID_DISPLAY_NAME', 400)
+      const cleaned = body.display_name.normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+      if (!cleaned || cleaned.length > 40) fail('INVALID_DISPLAY_NAME', 400)
+      sets.push('display_name=?')
+      params.push(cleaned)
+    }
+    if ('avatar' in body) {
+      if (body.avatar === null || body.avatar === '') {
+        sets.push('avatar=NULL')
+      } else if (typeof body.avatar === 'string') {
+        const raw = body.avatar.trim()
+        if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(raw) || raw.length > 96_000) {
+          fail('INVALID_AVATAR', 400)
+        }
+        sets.push('avatar=?')
+        params.push(raw)
+      } else {
+        fail('INVALID_AVATAR', 400)
+      }
+    }
+    if (sets.length) {
+      sets.push('updated_at=?')
+      params.push(c.get('now'), account_id)
+      await c.get('db').run(`UPDATE accounts SET ${sets.join(',')} WHERE id=?`, ...params)
+    }
+    return c.json({ account: await accountFor(c, account_id) })
   })
   app.delete('/api/auth/identities/:id', async (c) => {
     const { account_id } = await session(c, true),

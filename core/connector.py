@@ -1924,6 +1924,23 @@ async def unlink(request: Request, identity: str):
     return result
 
 
+@router.patch("/api/account/profile")
+async def update_profile(request: Request):
+    c = connector(request)
+    body = await request.json()
+    payload: dict[str, Any] = {}
+    if "display_name" in body:
+        payload["display_name"] = body["display_name"]
+    if "avatar" in body:
+        payload["avatar"] = body["avatar"]
+    result = await c.api("PATCH", "/api/cp/me", payload)
+    if isinstance(result, dict) and isinstance(result.get("account"), dict):
+        c.cloud["account"] = result["account"]
+        c.save()
+        c.event("account.changed")
+    return result
+
+
 @router.get("/api/fleet/directory")
 async def directory(request: Request):
     c = connector(request)

@@ -95,6 +95,7 @@ export interface CloudAccount {
   id: string;
   display_name: string;
   contact_email: string | null;
+  avatar?: string | null;
   created_at: number;
 }
 

@@ -5,7 +5,8 @@ import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05
+import mig06 from '../migrations/0006_account_avatar.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05 + '\n' + mig06
 import { CapturingMailer } from '../src/mailer'
 import { jcsDumps } from '../../web/src/core/cp-types'
 import { createControlPlaneApp, type Deps, type Bindings } from '../src'
@@ -24,7 +25,7 @@ async function fixture(deps: Deps = {}) {
   const roomNotifier = vi.fn(async () => {}),
     roomHandler = vi.fn(async () => new Response('room'))
   const app = createControlPlaneApp({ db, now: () => now, roomNotifier, roomHandler, ...deps })
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'test', null, now, now)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'test', null, now, now)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','test',?,?,?,?)",
     'sid',

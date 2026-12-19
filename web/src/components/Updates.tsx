@@ -41,14 +41,25 @@ const trigger = (open: () => void) => void triggerUpdates(open, () => toast("已
 export function UpdateButton({ collapsed, onOpen }: { collapsed: boolean; onOpen: () => void }) {
   const view = useUpdates();
   const label = ICON_LABEL[view.icon](view);
+  const highlight = view.icon === "available" || view.icon === "updating";
   return (
-    <button type="button" className={cx("nav-link nav-collapsed relative", !collapsed && "w-[30px] shrink-0")} aria-label={label} title={label} onClick={() => trigger(onOpen)}>
+    <button
+      type="button"
+      className={cx(
+        "nav-link nav-collapsed relative",
+        !collapsed && "h-7 min-h-0 w-7 shrink-0 rounded-full",
+        highlight && "bg-primary/10 text-primary hover:bg-primary/15",
+      )}
+      aria-label={label}
+      title={label}
+      onClick={() => trigger(onOpen)}
+    >
       <UpdateGlyph view={view} />
       {view.unseenDot && (
         <span
           data-update-dot={view.unseenDot}
           aria-hidden
-          className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar"
+          className="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-danger ring-2 ring-sidebar"
         />
       )}
     </button>

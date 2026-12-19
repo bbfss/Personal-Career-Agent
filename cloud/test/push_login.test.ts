@@ -5,13 +5,14 @@ import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
+import mig06 from '../migrations/0006_account_avatar.sql?raw'
 import { jcsDumps } from '../../web/src/core/cp-types'
 import { computePin6Tag, pin6SigParts } from '../../web/src/core/tunnel/fleet'
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { base64, issuer, sign, utf8 } from '../src/jwt'
 
-const migration = [mig01, mig02, mig03, mig04, mig05].join('\n')
+const migration = [mig01, mig02, mig03, mig04, mig05, mig06].join('\n')
 const nodeSqlite = 'node:sqlite'
 const { DatabaseSync } = await import(nodeSqlite)
 const account = vectors.identities.account_id
@@ -47,7 +48,7 @@ async function setup() {
   } as unknown as Bindings
   const roomNotifier = vi.fn(async () => {})
   const app = createControlPlaneApp({ db, now: () => now, roomNotifier })
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'Owner', 'owner@example.com', now, now)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'Owner', 'owner@example.com', now, now)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','Mac',?,?,?,?)",
     'sid-owner',
@@ -349,7 +350,7 @@ it('cancels pending push login, reports online approver count, enforces reauth_a
     roomNotifier,
     onlineEndpoints: async () => onlineSet,
   })
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'Owner', 'owner@example.com', clock, clock)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'Owner', 'owner@example.com', clock, clock)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','Mac',?,?,?,?)",
     'sid-owner',

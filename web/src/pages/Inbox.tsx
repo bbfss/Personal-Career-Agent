@@ -27,6 +27,7 @@ import {
   useMinuteTick,
 } from "../ui";
 import { getDraft, useHasDraft } from "../core/drafts";
+import { setProfileDockPref, useProfileDockPref } from "../prefs";
 import ContactPane from "./Chat";
 
 // 待人工提前：最需要处理的分类紧跟「全部」
@@ -38,7 +39,6 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "resolved", label: "已解决" },
 ];
 
-const PROFILE_DOCK_KEY = "inbox-profile-dock";
 const PHASE_LABEL: Partial<Record<DevicePhase, string>> = { offline: "离线", unauthorized: "授权失效", mismatch: "身份不匹配", connecting: "连接中" };
 const isBad = (c: DeviceConn) => c.status.phase === "offline" || c.status.phase === "unauthorized" || c.status.phase === "mismatch";
 
@@ -62,12 +62,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
   const [listHidden, setListHidden] = useState(false);
   const [listPreview, setListPreview] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [dockPreference, setDockPreference] = useState<boolean | undefined>(() => {
-    try {
-      const saved = localStorage.getItem(PROFILE_DOCK_KEY);
-      if (saved !== null) return saved === "open";
-    } catch { /* 存储不可用 */ }
-  });
+  const dockPreference = useProfileDockPref() ?? undefined;
   const md = useMedia("(min-width: 768px)");
   const lg = useMedia("(min-width: 1024px)");
   const wide = useMedia("(min-width: 1280px)");
@@ -79,9 +74,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
       return;
     }
     setListPreview(false);
-    setDockPreference(open);
-    try { localStorage.setItem(PROFILE_DOCK_KEY, open ? "open" : "closed"); }
-    catch { /* 存储不可用 */ }
+    setProfileDockPref(open);
   };
   const selectConversation = useCallback(() => {
     setListPreview(false);

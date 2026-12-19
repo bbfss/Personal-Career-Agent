@@ -4,7 +4,8 @@ import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05
+import mig06 from '../migrations/0006_account_avatar.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05 + '\n' + mig06
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { CapturingMailer } from '../src/mailer'
@@ -713,4 +714,24 @@ it('allows passwordless demo alias login only when configured via env and never 
   expect((await f.call('/api/cp/me', undefined, cookie!.split(';')[0])).status).toBe(200)
   // link 意图绝不走免密分支
   expect((await f.call('/api/auth/email/send', { email: 'yingdian', intent: 'link' }, cookie!.split(';')[0])).status).toBe(400)
+})
+
+it('updates account display_name and safe image data-url avatar via PATCH /api/cp/me', async () => {
+  const f = fixture()
+  const ch = await f.challenge()
+  const login = await f.verify({ email: ch.email, challenge_id: ch.challenge_id, code: ch.code })
+  const cookie = login.headers.get('Set-Cookie')!.split(';')[0]
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const updated = await f.call('/api/cp/me', { display_name: '测试昵称', avatar: tinyPng }, cookie, 'PATCH')
+  expect(updated.status).toBe(200)
+  const body = await updated.json<{ account: { display_name: string; avatar: string | null } }>()
+  expect(body.account.display_name).toBe('测试昵称')
+  expect(body.account.avatar).toBe(tinyPng)
+  // 清空头像
+  const cleared = await f.call('/api/cp/me', { avatar: null }, cookie, 'PATCH')
+  expect(cleared.status).toBe(200)
+  expect((await cleared.json<{ account: { avatar: string | null } }>()).account.avatar).toBeNull()
+  // 拒绝非法 SVG 与空白昵称
+  expect((await f.call('/api/cp/me', { avatar: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }, cookie, 'PATCH')).status).toBe(400)
+  expect((await f.call('/api/cp/me', { display_name: '   ' }, cookie, 'PATCH')).status).toBe(400)
 })

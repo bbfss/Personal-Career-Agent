@@ -40,7 +40,8 @@ vi.mock("../index", async (importOriginal) => ({
   useDeviceKey: () => conn.key, useDeviceConn: () => conn, useClient: () => client,
   useConnections: () => [conn], useDeviceAgents: () => ({}), useConn: () => conn,
 }));
-vi.mock("../../management", () => ({
+vi.mock("../../management", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../management")>(),
   useChannels: () => ({
     accounts,
     drivers: [
@@ -166,13 +167,15 @@ it("requests automatic installation by name and confirms cancellation from the s
 });
 
 const managed = { ...account("wx-m", "托管微信", "connecting"), managed_instance: true };
-const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+const detailDialog = () => document.querySelector<HTMLElement>('[data-channel-detail-modal="true"]')!;
+const subDialog = () => document.querySelector<HTMLElement>('[role="dialog"]:not([data-channel-detail-modal="true"])');
+const dialog = () => subDialog()!;
 const dialogButton = (label: string) => [...dialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const openLogin = async (acc: ChannelAccount = managed) => {
   accounts = [...accounts, acc];
   await render(acc.id);
-  const login = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!;
+  const login = [...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!;
   await click(login);
 };
 
@@ -253,7 +256,8 @@ describe("managed WeChat login dialog", () => {
     await advance(5000);
     expect(client.channelLoginChallenge.mock.calls.length).toBe(calls);
     await click(dialogButton("完成")!);
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(subDialog()).toBeNull();
+    expect(detailDialog()).not.toBeNull();
   });
 
   it("ignores a stale poll that resolves after a newer login action", async () => {
@@ -481,7 +485,7 @@ describe("feishu lark-cli", () => {
     expect(location.hash).toBe("#/d/peer/channels/fs-new");
     await render(owned.id);
     expect(client.channelLoginChallenge).toHaveBeenCalledWith("fs-new");
-    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const modal = dialog();
     expect(modal.textContent).toContain("扫码创建飞书应用");
     expect(modal.querySelector('[aria-label="飞书创建应用二维码"]')).not.toBeNull();
     const link = [...modal.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent === "在浏览器中打开")!;
@@ -500,8 +504,8 @@ describe("feishu lark-cli", () => {
     client.channelLoginChallenge.mockResolvedValue({ stage: "qr_ready", ...payload });
     accounts = [...accounts, owned];
     await render(owned.id);
-    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
-    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await click([...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = dialog();
     expect(modal.querySelector('[aria-label="飞书创建应用二维码"]')).toBeNull();
     expect(modal.querySelector("svg[aria-label], canvas, img")).toBeNull();
     expect(modal.querySelector("a")).toBeNull();
@@ -513,8 +517,8 @@ describe("feishu lark-cli", () => {
     client.channelLoginAction.mockResolvedValue({ stage: "qr_ready", qr_payload: OPEN_URL, open_url: OPEN_URL });
     accounts = [...accounts, owned];
     await render(owned.id);
-    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
-    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await click([...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = dialog();
     expect(modal.querySelector('[role="status"]')?.textContent).toBe("二维码已失效");
     await click(button(modal, "刷新二维码")!);
     expect(client.channelLoginAction).toHaveBeenCalledWith("fs-new", "refresh_qr");
@@ -525,8 +529,8 @@ describe("feishu lark-cli", () => {
     client.channelLoginChallenge.mockResolvedValue({ stage: "unavailable", message: "飞书应用创建未写入本地配置，请重试", actions: ["refresh_qr"] });
     accounts = [...accounts, owned];
     await render(owned.id);
-    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
-    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await click([...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = dialog();
     expect(modal.querySelector('[role="status"]')?.textContent).toBe("飞书应用创建未写入本地配置，请重试");
     await click(button(modal, "重试")!);
     expect(client.channelLoginAction).toHaveBeenCalledWith("fs-new", "refresh_qr");
@@ -554,12 +558,12 @@ describe("feishu lark-cli", () => {
     accounts = [...accounts, { ...owned, config: { ...owned.config, cli_app_id: "cli_done" }, status: "connected" },
       feishuAccount("fs-r", "复用", { connection_mode: "lark_cli", cli_profile: "gone-profile" }, "connected")];
     await render("fs-new");
-    let form = main.querySelector<HTMLFormElement>("form")!;
+    let form = detailDialog().querySelector<HTMLFormElement>("form")!;
     expect(form.querySelector('[translate="no"].font-mono')?.textContent).toBe("pca-fs-new");
     expect(form.querySelector('input[name="app_id"]')).toBeNull();
     expect(form.querySelector('[role="combobox"][aria-label="lark-cli Profile"]')).toBeNull();
     await render("fs-r");
-    form = main.querySelector<HTMLFormElement>("form")!;
+    form = detailDialog().querySelector<HTMLFormElement>("form")!;
     expect(form.querySelector('input[name="app_secret"]')).toBeNull();
     const trigger = form.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="lark-cli Profile"]')!;
     expect(trigger.textContent).toContain("gone-profile（未找到）");
@@ -570,7 +574,7 @@ describe("feishu lark-cli", () => {
   it("hides lark-cli fields for websocket accounts", async () => {
     accounts = [...accounts, feishuAccount("fs-ws", "长连接", { connection_mode: "websocket", app_id: "cli_ws", app_secret: "***" }, "connected")];
     await render("fs-ws");
-    const form = main.querySelector<HTMLFormElement>("form")!;
+    const form = detailDialog().querySelector<HTMLFormElement>("form")!;
     expect(form.querySelector('[name="cli_profile"]')).toBeNull();
     expect(form.querySelector('[name="cli_bin"]')).toBeNull();
     expect(form.querySelector('input[name="app_id"]')).not.toBeNull();
@@ -580,9 +584,9 @@ describe("feishu lark-cli", () => {
     const pending = { ...owned, status: "qr_pending" as const, webhook_path: "/api/channels/fs-new/webhook" };
     accounts = [...accounts, pending];
     await render(pending.id);
-    expect(main.textContent).not.toContain("回调地址");
-    expect(main.textContent).not.toContain("/api/channels/fs-new/webhook");
-    expect(button(main, "退出登录")).toBeUndefined();
+    expect(detailDialog().textContent).not.toContain("回调地址");
+    expect(detailDialog().textContent).not.toContain("/api/channels/fs-new/webhook");
+    expect(button(detailDialog(), "退出登录")).toBeUndefined();
   });
 
   it("keeps polling through syncing to connected after qr_login flips to false", async () => {
@@ -599,14 +603,14 @@ describe("feishu lark-cli", () => {
         .mockResolvedValueOnce({ stage: "connected", status: "connected" });
       accounts = [...accounts, owned];
       await render(owned.id);
-      await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
-      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("应用已创建，正在连接飞书…");
+      await click([...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+      expect(dialog()?.textContent).toContain("应用已创建，正在连接飞书…");
       // Simulate reload() updating the account after cli_app_id is persisted (qr_login -> false)
       accounts = accounts.map((a) => (a.id === owned.id ? syncingAccount : a));
       await render(owned.id);
       await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
       expect(client.channelLoginChallenge).toHaveBeenCalledTimes(2);
-      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe("飞书已连接");
+      expect(dialog().querySelector('[role="status"]')?.textContent).toBe("飞书已连接");
     } finally {
       vi.useRealTimers();
     }
@@ -626,17 +630,17 @@ describe("feishu lark-cli", () => {
         .mockResolvedValueOnce({ stage: "unavailable", status: "error", message: "未发布事件订阅" });
       accounts = [...accounts, owned];
       await render(owned.id);
-      await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
-      expect(document.querySelector('[role="dialog"] [aria-label="飞书创建应用二维码"]')).not.toBeNull();
+      await click([...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+      expect(dialog().querySelector('[aria-label="飞书创建应用二维码"]')).not.toBeNull();
       // Account SSE update clears qr_login and persists cli_app_id while last challenge is still qr_ready
       accounts = accounts.map((a) => (a.id === owned.id ? boundConnecting : a));
       await render(owned.id);
-      expect(document.querySelector('[role="dialog"] [aria-label="飞书创建应用二维码"]')).toBeNull();
-      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toContain("正在连接飞书");
+      expect(dialog().querySelector('[aria-label="飞书创建应用二维码"]')).toBeNull();
+      expect(dialog().querySelector('[role="status"]')?.textContent).toContain("正在连接飞书");
       await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
       expect(client.channelLoginChallenge).toHaveBeenCalledTimes(2);
-      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe("未发布事件订阅");
-      expect(button(document.querySelector('[role="dialog"]')!, "重试")).toBeUndefined();
+      expect(dialog().querySelector('[role="status"]')?.textContent).toBe("未发布事件订阅");
+      expect(button(dialog(), "重试")).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
@@ -647,7 +651,7 @@ describe("feishu lark-cli", () => {
       connection_mode: "lark_cli", cli_profile: "custom-p", cli_bin: "/opt/bin/lark-cli",
     }, "connected")];
     await render("fs-custom");
-    const input = main.querySelector<HTMLInputElement>('input[name="cli_profile"]');
+    const input = detailDialog().querySelector<HTMLInputElement>('input[name="cli_profile"]');
     expect(input).not.toBeNull();
     expect(input?.value).toBe("custom-p");
   });
@@ -826,26 +830,26 @@ describe("wechat home_bridge", () => {
 
     try {
       await render(acc.id);
-      expect(main.textContent).toContain("本机微信连接（防风控模式）");
-      expect(main.textContent).toContain("AI 接待与防误回设置");
-      expect(main.textContent).toContain("防风控发送节奏");
-      expect(main.textContent).toContain("Mac-mini");
-      expect(main.textContent).toContain("微信已登录（黄十七）");
-      expect(main.textContent).toContain("近 1 分 2/8");
-      expect(main.textContent).toContain("近 1 时 15/60");
+      expect(detailDialog().textContent).toContain("本机微信连接（防风控模式）");
+      expect(detailDialog().textContent).toContain("AI 接待与防误回设置");
+      expect(detailDialog().textContent).toContain("防风控发送节奏");
+      expect(detailDialog().textContent).toContain("Mac-mini");
+      expect(detailDialog().textContent).toContain("微信已登录（黄十七）");
+      expect(detailDialog().textContent).toContain("近 1 分 2/8");
+      expect(detailDialog().textContent).toContain("近 1 时 15/60");
       // Raw internal backend jargon must not clutter status card
-      expect(main.textContent).not.toContain("macos-ax");
+      expect(detailDialog().textContent).not.toContain("macos-ax");
       // MimicWX-only fields and raw bridge_token must stay hidden
-      expect(main.querySelector('[name="base_url"]')).toBeNull();
-      expect(main.querySelector('[name="api_token"]')).toBeNull();
-      expect(main.querySelector('[name="bridge_token"]')).toBeNull();
+      expect(detailDialog().querySelector('[name="base_url"]')).toBeNull();
+      expect(detailDialog().querySelector('[name="api_token"]')).toBeNull();
+      expect(detailDialog().querySelector('[name="bridge_token"]')).toBeNull();
       // connection_mode remains accessible so user can control which bridge to use
-      expect(main.querySelector('[name="connection_mode"]')).not.toBeNull();
+      expect(detailDialog().querySelector('[name="connection_mode"]')).not.toBeNull();
 
       // Open connected modal: shows next-steps checklist & test-send button cleanly
-      const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
+      const cfgBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
       await click(cfgBtn);
-      const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      const dlg = dialog();
       expect(dlg.textContent).toContain("开始使用前确认 3 件事");
       expect(dlg.textContent).toContain("去会话页查看");
       expect(dlg.textContent).toContain("网络前提：这是 Tailscale 专网地址");
@@ -887,7 +891,7 @@ describe("wechat home_bridge", () => {
       // Close modal and trigger unbind directly from detail status card
       const closeBtn = dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
       await click(closeBtn);
-      const unbindCardBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
+      const unbindCardBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
       await click(unbindCardBtn);
       expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
     } finally {
@@ -909,9 +913,9 @@ describe("wechat home_bridge", () => {
     client.patchChannel.mockResolvedValue(acc);
 
     await render(acc.id);
-    const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
+    const cfgBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
     await click(cfgBtn);
-    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const dlg = dialog();
     expect(dlg.textContent).toContain("尚未识别到电脑可直连的地址");
     const macBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("下载 Mac 一键连接器"))!;
     expect(macBtn.disabled).toBe(true);
@@ -1016,11 +1020,11 @@ describe("wechat home_bridge", () => {
       client.deleteChannel.mockResolvedValue(undefined);
 
       await render(acc.id);
-      const startDetailBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("一键连接这台电脑的微信"))!;
+      const startDetailBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("一键连接这台电脑的微信"))!;
       expect(startDetailBtn).toBeTruthy();
       await click(startDetailBtn);
 
-      const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      const dlg = dialog();
       expect(dlg.textContent).toContain("直接连接这台电脑上的微信");
       expect(dlg.textContent).toContain("需要开启「ServiceAgent」辅助功能权限");
       expect(dlg.textContent).not.toContain("推荐使用 ServiceAgent 桌面端");
@@ -1051,17 +1055,17 @@ describe("wechat home_bridge", () => {
 
       // Close modal: detail page shows tray hosted badge + stop button; unbind stops local bridge first
       await click(dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
-      expect(main.textContent).toContain("由当前桌面端托盘常驻运行");
-      const unbindBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
+      expect(detailDialog().textContent).toContain("由当前桌面端托盘常驻运行");
+      const unbindBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
       await click(unbindBtn);
       expect(stopDesktopWeChatBridge).toHaveBeenCalledWith("wx-home-1");
       expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
 
       // Delete account also stops local bridge
       stopDesktopWeChatBridge.mockClear();
-      const delBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "删除账号")!;
+      const delBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "删除账号")!;
       await click(delBtn);
-      const confirmDel = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "确认删除")!;
+      const confirmDel = [...dialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "确认删除")!;
       await click(confirmDel);
       expect(stopDesktopWeChatBridge).toHaveBeenCalledWith("wx-home-1");
       expect(client.deleteChannel).toHaveBeenCalledWith("wx-home-1");
@@ -1171,9 +1175,9 @@ describe("wechat home_bridge", () => {
       accounts = [...accounts, acc];
       await render(acc.id);
       // 极简权限清单：短标题 + 短用途，未授权整行直达系统设置并弹出置顶拖拽浮框
-      expect(main.textContent).toContain("开启系统权限");
-      expect(main.textContent).toContain("控制微信收发");
-      const helperBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      expect(detailDialog().textContent).toContain("开启系统权限");
+      expect(detailDialog().textContent).toContain("控制微信收发");
+      const helperBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) =>
         b.textContent?.includes("辅助功能") && b.textContent?.includes("授权"),
       )!;
       expect(helperBtn).toBeTruthy();
@@ -1182,6 +1186,103 @@ describe("wechat home_bridge", () => {
       expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
     } finally {
       setPlatform(origPlatform);
+    }
+  });
+});
+
+describe("floating channel settings card modal", () => {
+  it("keeps the channel overview cards mounted underneath and closes only the card modal on close button or Escape", async () => {
+    await render("wx-a");
+    // 背后渠道列表与卡片不被替换
+    expect(main.querySelector('a[href="#/d/peer/channels/wx-a"]')).not.toBeNull();
+    expect(main.querySelector('a[href="#/d/peer/channels/wx-b"]')).not.toBeNull();
+    // 浮起设置卡片呈现对应渠道设置
+    const modal = detailDialog();
+    expect(modal).not.toBeNull();
+    expect(modal.textContent).toContain("主账号");
+    expect(modal.querySelector('input[name="name"]')).not.toBeNull();
+    // 按 Escape 关闭设置卡片回到渠道总览
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(location.hash).toBe("#/d/peer/channels");
+  });
+
+  it("closes via close button and keeps nested modal Escape scoped to the topmost dialog", async () => {
+    await render("wx-a");
+    const delBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "删除账号")!;
+    await click(delBtn);
+    expect(subDialog()).not.toBeNull();
+    // 按 Esc 仅关掉顶层确认删除弹窗，不误关渠道设置卡片
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(subDialog()).toBeNull();
+    expect(detailDialog()).not.toBeNull();
+    expect(location.hash).toBe("");
+    // 点击右上角关闭按钮返回渠道列表
+    await click(detailDialog().querySelector<HTMLButtonElement>('button[aria-label="关闭渠道设置"]')!);
+    expect(location.hash).toBe("#/d/peer/channels");
+  });
+
+  it("caches bound channels across remounts, decouples slow drivers, and refreshes on channel SSE events", async () => {
+    const actualMgmt = await vi.importActual<typeof import("../../management")>("../../management");
+    let resolveDrivers!: (val: unknown[]) => void;
+    const channelsFetch = vi.fn(async () => [connected]);
+    const driversFetch = vi.fn(() => new Promise<unknown[]>((r) => { resolveDrivers = r; }));
+    let eventHandler: ((e: { type: string }) => void) | undefined;
+    const fakeConn = {
+      key: "peer",
+      identityKey: "id-peer",
+      generation: 1,
+      status: { phase: "online" },
+      client: { channels: channelsFetch, channelDrivers: driversFetch },
+      events: {
+        onEvent: (fn: (e: { type: string }) => void) => { eventHandler = fn; return () => {}; },
+        onReconnect: () => () => {},
+      },
+    };
+    const origConn = { ...conn };
+    Object.assign(conn, fakeConn);
+    let latest: ReturnType<typeof actualMgmt.useChannels> | undefined;
+    function Probe() {
+      latest = actualMgmt.useChannels();
+      return <div data-count={latest.accounts?.length ?? -1} data-drivers={latest.drivers?.length ?? -1} />;
+    }
+    try {
+      await act(async () => { root.render(<Probe />); });
+      // channels() 毫秒级返回后立即渲染已绑定账号，不被未完成的 channelDrivers() 阻塞
+      expect(channelsFetch).toHaveBeenCalledTimes(1);
+      expect(driversFetch).toHaveBeenCalledTimes(1);
+      expect(latest?.accounts).toHaveLength(1);
+      expect(latest?.drivers).toBeUndefined();
+
+      await act(async () => {
+        resolveDrivers([driver]);
+        await Promise.resolve();
+      });
+      expect(latest?.drivers).toHaveLength(1);
+
+      // 卸载并重新挂载（如切走再切回渠道设置页）：直接命中缓存，0 次额外请求且不闪 undefined
+      await act(async () => { root.unmount(); });
+      root = createRoot(main);
+      await act(async () => { root.render(<Probe />); });
+      expect(latest?.accounts).toHaveLength(1);
+      expect(latest?.drivers).toHaveLength(1);
+      expect(channelsFetch).toHaveBeenCalledTimes(1);
+      expect(driversFetch).toHaveBeenCalledTimes(1);
+
+      // 收到 channel 实时事件时自动强制刷新
+      driversFetch.mockImplementationOnce(async () => [driver]);
+      channelsFetch.mockResolvedValueOnce([connected, disabled]);
+      await act(async () => {
+        eventHandler?.({ type: "channel" });
+        await Promise.resolve();
+      });
+      expect(channelsFetch).toHaveBeenCalledTimes(2);
+      expect(latest?.accounts).toHaveLength(2);
+    } finally {
+      Object.assign(conn, origConn);
     }
   });
 });

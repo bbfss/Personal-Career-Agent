@@ -63,25 +63,27 @@ function useScope() {
   return { device, conn, client, guard, readOnly };
 }
 
+const TAB_TITLE: Record<Tab, string> = { chat: "对话模型", embeddings: "向量模型", proposals: "学习模型" };
+const TAB_TARGET_ID: Record<Tab, string> = {
+  chat: "setting-models-chat",
+  embeddings: "setting-models-embeddings",
+  proposals: "setting-models-proposals",
+};
+
 function ModelsPage({ tab, readOnly: readOnlyProp, targetDevice, children }: {
   tab: Tab; readOnly?: boolean; targetDevice?: DeviceKey; children: ReactNode;
 }) {
   const scope = useScope();
   const readOnly = readOnlyProp ?? scope.readOnly;
   const device = targetDevice ?? scope.device;
-  return <div className="h-full overflow-y-auto">
-    <div className="page-content">
-      <header className="page-heading mb-4">
-        <h1>模型服务</h1>
+  return <div className="h-full overflow-y-auto bg-app">
+    <div id={TAB_TARGET_ID[tab]} tabIndex={-1} className="page-content pt-6 outline-none sm:pt-8">
+      <header className="page-heading mb-5">
+        <h1 className="text-[20px] font-semibold tracking-tight">{TAB_TITLE[tab]}</h1>
         <div className="flex items-center gap-2">
           {readOnly ? <ReadOnlyBadge /> : tab !== "proposals" && <AddMenu tab={tab} device={device} />}
         </div>
       </header>
-      <nav className="section-tabs" aria-label="模型类型">
-        <a href={href("models", undefined, scope.device)} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
-        <a href={href("embeddings", undefined, scope.device)} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
-        <a href={href("proposals", undefined, scope.device)} aria-current={tab === "proposals" ? "page" : undefined}>学习模型</a>
-      </nav>
       {children}
     </div>
   </div>;
@@ -566,10 +568,12 @@ function ProposalServerCard({ conn, showDevice }: { conn: DeviceConn; showDevice
                 placeholder={service?.model || "服务默认模型"} onChange={(e) => set("model", e.target.value)} />
               <datalist id={listId}>{service?.model && <option value={service.model} />}</datalist>
             </Field>
-            <Field label="采样温度">
-              <input className="input tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
-                placeholder="0.2" aria-invalid={tempInvalid || undefined} onChange={(e) => set("temperature", e.target.value)} />
-            </Field>
+            <div id="setting-proposal-temperature" tabIndex={-1} className="scroll-mt-6 outline-none">
+              <Field label="采样温度">
+                <input className="input tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
+                  placeholder="0.2" aria-invalid={tempInvalid || undefined} onChange={(e) => set("temperature", e.target.value)} />
+              </Field>
+            </div>
           </div>
           {tempInvalid && <p role="alert" className="text-2xs text-danger">采样温度需在 0–2 之间</p>}
           {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，无法学习和回放。先在「对话模型」中启用一个服务。</p>}

@@ -15,6 +15,18 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "settings-modal-and-inline-search", area: "界面", title: "T3 Code 风格设置弹窗、内联模糊搜索与极简左下角工具栏",
+    points: [
+      "重构「设置」为居中浮起双栏弹窗，左侧按「偏好」「模型」「连接与扩展」「环境与系统」4 组 10 项分组导航，支持点击遮罩、关闭按钮或 Esc 返回原页面",
+      "设置侧栏顶部内置实时模糊搜索（支持 / 与 ⌘F / Ctrl+F 快捷聚焦），支持中文、同义词、拼音、简称、无空格复合词与拼写容错，高亮匹配词并支持点击直达、自动展开折叠块与两次脉冲定位",
+      "重设计「通用」为高实用高频入口：业务信息收敛为可展开摘要卡，新增外观模式快捷切换、收起侧栏、会话旁显示客户档案、实时运行状态与检查更新",
+      "重设计「环境与账号」顶部账号资料卡：已登录直接呈现头像（支持裁剪上传与恢复默认）、可点击编辑昵称与绑定邮箱/设备数；连接拓扑地图所有连线中点清晰展示连接方式图标与状态（本机 / 局域网 / Tailscale / 公网直连 / SSH 隧道 / 云中继）并支持点击连线管理线路",
+      "侧边栏左下角改为 T3 Code 风格单行极简工具栏：左侧紧凑排列设置、开发进度与更新图标，右侧胶囊清晰标识当前为「服务端」或「客户端」及在线状态，收起侧栏后同步保留角色图标与状态点",
+      "优化「渠道」加载与交互：跨页面切换缓存已绑定渠道并将账号列表与驱动探测解耦并行，消除每次进入渠道页的卡顿与闪烁；点击渠道卡片不再替换设置页，改为原地弹出该渠道专属浮起设置卡片",
+    ],
+    commits: ["8447b08", "b75d12d", "d1a0bd4", "d050113"],
+  },
+  {
     id: "wiki-multiview-tables-and-ux", area: "界面", title: "知识库多维表格插件、多视图引擎、文档内嵌与人性化表格交互",
     points: [
       "新增独立内置插件「多维表格」，并在知识库顶部收口为统一「+ 新建」菜单（新建文档 / 新建多维表格），支持按公司业务自由建表、设置字段级 AI 读写权限及一键启停插件联动",
@@ -536,9 +548,9 @@ export function ProgressNavLink({ collapsed, active }: { collapsed: boolean; act
   const label = unseen ? "开发进度，有新更新" : "开发进度";
   return (
     <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={label} title={label}
-      className={cx("nav-link nav-collapsed relative", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
+      className={cx("nav-link nav-collapsed relative", !collapsed && "h-7 min-h-0 w-7 shrink-0 rounded-lg", active && "nav-active")}>
       <ProgressMark />
-      {unseen && <span data-progress-dot aria-hidden className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar" />}
+      {unseen && <span data-progress-dot aria-hidden className="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-danger ring-2 ring-sidebar" />}
     </a>
   );
 }
