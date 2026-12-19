@@ -1,9 +1,9 @@
 // 联系人档案页：复用通用多维表格引擎查看和编辑联系人；通用设置页
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Monitor, Moon, Plus, RefreshCw, Sun, Users } from "lucide-react";
+import { ArrowDown, Check, ChevronLeft, ChevronRight, FolderInput, FolderOpen, Monitor, Moon, Plus, RefreshCw, Sun, Users } from "lucide-react";
 import {
   ApiError, createTargetState, DeviceContext, envApiBase, errCode, errText, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
-  localBase, platform, probeHealth, rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, storedApiBase, useConnections, useContact,
+  localBase, platform, probeHealth, retryDevice, rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, storedApiBase, useConnections, useContact,
   useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents, useScopeFields,
   useWorkspaceRevision,
   type AgentSummary, type CloseBehavior, type Contact, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent,
@@ -744,10 +744,82 @@ function DesktopAppSection() {
 function HealthSettings() {
   const { health, reachable } = useDeviceHealth("local");
   const localConn = useDeviceConn("local");
+  const desktopHost = useDesktopHostState();
   const conn = localConn?.connState ?? "connecting";
   const remoteOnly = !!localConn?.isRemoteOnly;
   const enabled = useConnections().filter((c) => c.enabled);
   const online = enabled.filter((c) => c.status.phase === "online").length;
+
+  const [workspaceOverride, setWorkspaceOverride] = useState<string | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+  const [migrating, setMigrating] = useState(false);
+  const [migrateErr, setMigrateErr] = useState<string | null>(null);
+
+  const workspacePath = workspaceOverride || health?.workspace || "";
+  useEffect(() => {
+    if (health?.workspace && workspaceOverride && health.workspace === workspaceOverride) {
+      setWorkspaceOverride(null);
+    }
+  }, [health?.workspace, workspaceOverride]);
+
+  const p = platform();
+  const canOpenWorkspace = Boolean(p.isDesktop && p.openWorkspaceFolder);
+  const isManagedAgent = desktopHost.state
+    ? desktopHost.state.managed && desktopHost.state.activeRole === "agent"
+    : Boolean(p.managedHost);
+  const canMigrateWorkspace = Boolean(
+    !remoteOnly &&
+    p.isDesktop &&
+    p.pickWorkspaceFolder &&
+    p.migrateWorkspace &&
+    isManagedAgent,
+  );
+
+  const pickTarget = async () => {
+    if (!p.pickWorkspaceFolder || migrating) return;
+    setMigrateErr(null);
+    const picked = await p.pickWorkspaceFolder();
+    if (picked.cancelled || !picked.path) return;
+    if (picked.path === workspacePath) {
+      toast("目标文件夹与当前工作区相同", "error");
+      return;
+    }
+    setPendingTarget(picked.path);
+  };
+
+  const confirmMigrate = async () => {
+    if (!p.migrateWorkspace || !pendingTarget || migrating) return;
+    setMigrating(true);
+    setMigrateErr(null);
+    try {
+      const res = await p.migrateWorkspace(pendingTarget);
+      if (!res.ok) {
+        const msg = res.error || "工作区迁移失败";
+        setMigrateErr(msg);
+        toast(msg, "error");
+        return;
+      }
+      if (res.to) setWorkspaceOverride(res.to);
+      setPendingTarget(null);
+      setMigrateErr(null);
+      void retryDevice("local");
+      const countText = typeof res.copiedFiles === "number" ? `（已迁移 ${res.copiedFiles} 个文件）` : "";
+      toast(`工作区已迁移${countText}`);
+    } catch (e) {
+      const msg = errText(e);
+      setMigrateErr(msg);
+      toast(msg, "error");
+    } finally {
+      setMigrating(false);
+    }
+  };
+
+  const openWorkspace = async () => {
+    if (!p.openWorkspaceFolder) return;
+    const res = await p.openWorkspaceFolder();
+    if (!res.ok) toast("未能打开工作区文件夹", "error");
+  };
+
   const rows: [string, boolean | null, string][] = remoteOnly
     ? [
         ["本机角色", true, "遥控端"],
@@ -761,35 +833,128 @@ function HealthSettings() {
         ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
       ];
   return (
-    <SettingsSection id="setting-health-status" title="健康状态">
-      {rows.map(([name, on, text]) => (
-        <SettingsRow
-          key={name}
-          title={name}
-          control={
-            <span className="flex items-center gap-2 text-[13px] text-muted">
-              <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : name === "后端" && on === false ? "bg-danger" : "bg-faint")} />
-              {text}
-            </span>
+    <>
+      <SettingsSection id="setting-health-status" title="健康状态">
+        {rows.map(([name, on, text]) => (
+          <SettingsRow
+            key={name}
+            title={name}
+            control={
+              <span className="flex items-center gap-2 text-[13px] text-muted">
+                <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : name === "后端" && on === false ? "bg-danger" : "bg-faint")} />
+                {text}
+              </span>
+            }
+          />
+        ))}
+        {workspacePath && (
+          <SettingsRow
+            id="setting-health-workspace"
+            title="工作区路径"
+            description={<span className="break-all font-mono text-2xs text-muted">{workspacePath}</span>}
+            control={
+              (canOpenWorkspace || canMigrateWorkspace) ? (
+                <div className="flex items-center gap-1.5">
+                  {canOpenWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => void openWorkspace()}
+                      disabled={migrating}
+                      className="btn-ghost h-7 px-2.5 text-xs"
+                    >
+                      <FolderOpen aria-hidden className="h-3.5 w-3.5" />
+                      打开
+                    </button>
+                  )}
+                  {canMigrateWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => void pickTarget()}
+                      disabled={migrating}
+                      className="btn-outline h-7 px-2.5 text-xs"
+                    >
+                      {migrating ? <Spinner /> : <FolderInput aria-hidden className="h-3.5 w-3.5" />}
+                      {migrating ? "迁移中…" : "迁移目录"}
+                    </button>
+                  )}
+                </div>
+              ) : undefined
+            }
+          />
+        )}
+        {enabled.length > 1 && (
+          <div className="px-4 py-2">
+            <a href={href("environments")} className="row-link text-[13px]">
+              <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
+              <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
+            </a>
+          </div>
+        )}
+      </SettingsSection>
+
+      <Modal
+        open={Boolean(pendingTarget)}
+        title="迁移工作区"
+        onClose={() => {
+          if (!migrating) {
+            setPendingTarget(null);
+            setMigrateErr(null);
           }
-        />
-      ))}
-      {health?.workspace && (
-        <SettingsRow
-          id="setting-health-workspace"
-          title="工作区路径"
-          control={<span className="max-w-[360px] break-all text-right font-mono text-2xs text-muted">{health.workspace}</span>}
-        />
-      )}
-      {enabled.length > 1 && (
-        <div className="px-4 py-2">
-          <a href={href("environments")} className="row-link text-[13px]">
-            <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
-            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
-          </a>
+        }}
+      >
+        <div className="flex flex-col gap-3.5">
+          <div className="flex flex-col gap-2 rounded-lg border border-line/70 bg-sunken/60 p-3">
+            <div>
+              <div className="text-[11px] font-medium text-muted">当前目录</div>
+              <div className="mt-0.5 break-all font-mono text-2xs text-fg">{workspacePath}</div>
+            </div>
+            <div className="flex items-center gap-1.5 text-faint">
+              <ArrowDown aria-hidden className="h-3.5 w-3.5" />
+              <span className="text-[11px]">一键迁移全部文件至</span>
+            </div>
+            <div>
+              <div className="text-[11px] font-medium text-muted">目标目录</div>
+              <div className="mt-0.5 break-all font-mono text-2xs text-fg">{pendingTarget ?? ""}</div>
+            </div>
+          </div>
+          <p className="text-2xs leading-relaxed text-muted">
+            将短暂重启本地服务，完整复制并校验文件后切换路径；原目录确认就绪后移入废纸篓，失败自动回滚。
+          </p>
+          {migrateErr && (
+            <div role="alert" className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-2xs leading-relaxed text-danger">
+              {migrateErr}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              disabled={migrating}
+              onClick={() => void pickTarget()}
+              className="btn-ghost mr-auto h-8 px-2.5 text-xs"
+            >
+              重新选择
+            </button>
+            <button
+              type="button"
+              disabled={migrating}
+              onClick={() => { setPendingTarget(null); setMigrateErr(null); }}
+              className="btn-ghost h-8 px-3 text-xs"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={migrating}
+              onClick={() => void confirmMigrate()}
+              className="btn-primary h-8 px-3.5 text-xs"
+            >
+              {migrating ? <Spinner /> : null}
+              {migrating ? "迁移中…" : "开始迁移"}
+            </button>
+          </div>
         </div>
-      )}
-    </SettingsSection>
+      </Modal>
+    </>
   );
 }
 

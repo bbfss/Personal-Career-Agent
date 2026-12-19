@@ -494,8 +494,8 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     page: "settings",
     routeId: "health",
     targetId: "setting-health-workspace",
-    keywords: ["数据目录", "路径", "文件夹", "workspace", "path", "dir", "lujing"],
-    hintTerms: ["本地数据目录"],
+    keywords: ["数据目录", "路径", "文件夹", "迁移", "更换目录", "移动", "打开目录", "workspace", "path", "dir", "migrate", "move", "lujing", "qianyi"],
+    hintTerms: ["本地数据目录 · 支持一键迁移"],
   },
 ];
 

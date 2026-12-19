@@ -109,6 +109,15 @@ export interface DesktopHostState {
   error?: string | null;
 }
 
+export interface DesktopWorkspaceMigrationResult {
+  ok: boolean;
+  from?: string;
+  to?: string;
+  trashedOld?: boolean;
+  copiedFiles?: number;
+  error?: string;
+}
+
 /** 沉浸式窗口外壳状态（macOS 全屏时交通灯隐藏，渲染层据此收回侧栏左侧避让） */
 export interface DesktopWindowChrome {
   platform: string;
@@ -177,6 +186,12 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
   setRole: (role: DesktopRole) => ipcRenderer.invoke("pca:set-role", role) as Promise<DesktopHostState>,
   setCloseBehavior: (behavior: CloseBehavior) =>
     ipcRenderer.invoke("pca:set-close-behavior", behavior) as Promise<DesktopHostState>,
+  pickWorkspaceFolder: () =>
+    ipcRenderer.invoke("pca:pick-workspace-folder") as Promise<{ cancelled: boolean; path?: string }>,
+  migrateWorkspace: (targetDir: string) =>
+    ipcRenderer.invoke("pca:migrate-workspace", String(targetDir)) as Promise<DesktopWorkspaceMigrationResult>,
+  openWorkspaceFolder: () =>
+    ipcRenderer.invoke("pca:open-workspace-folder") as Promise<{ ok: boolean }>,
   respondClosePrompt: (action: "minimize" | "quit" | "cancel", remember: boolean) =>
     ipcRenderer.send("pca:close-prompt-reply", { action, remember: Boolean(remember) }),
   ackClosePrompt: () => ipcRenderer.send("pca:close-prompt-shown"),

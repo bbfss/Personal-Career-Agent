@@ -23,7 +23,8 @@ import {
 } from "electron";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
-import { chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cp } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -38,6 +39,7 @@ import type {
   DesktopWeChatBridgeStartRequest,
   DesktopWeChatBridgeState,
   DesktopWeChatBridgeTargetKind,
+  DesktopWorkspaceMigrationResult,
 } from "./preload";
 
 const LEGACY_APP_NAME = "骑手招聘客服";
@@ -76,6 +78,7 @@ interface DesktopConfig {
   closeBehavior: CloseBehavior; // 仅在 agent（AI 服务端）模式下生效
   port: number;
   legacyDataDir?: string | null;
+  workspaceDir?: string | null; // 用户自定义迁移后的工作区目录
   wechatBridges?: SavedWeChatBridge[];
 }
 
@@ -122,13 +125,14 @@ function loadConfig(): DesktopConfig {
             : "ask",
         port: typeof raw.port === "number" && raw.port > 0 && raw.port < 65536 ? raw.port : DEFAULT_HOST_PORT,
         legacyDataDir: typeof raw.legacyDataDir === "string" && raw.legacyDataDir ? raw.legacyDataDir : null,
+        workspaceDir: typeof raw.workspaceDir === "string" && raw.workspaceDir ? raw.workspaceDir : null,
         wechatBridges: sanitizeSavedBridges(raw.wechatBridges),
       };
     }
   } catch (err) {
     console.error("读取桌面端配置失败，使用默认值", err);
   }
-  return { role: null, closeBehavior: "ask", port: DEFAULT_HOST_PORT, legacyDataDir: null, wechatBridges: [] };
+  return { role: null, closeBehavior: "ask", port: DEFAULT_HOST_PORT, legacyDataDir: null, workspaceDir: null, wechatBridges: [] };
 }
 
 function saveConfig(next: DesktopConfig) {
@@ -1447,9 +1451,11 @@ function resolveBundledRuntime(): { python: string; backendDir: string } | null 
 function agentDataDirs() {
   const root = path.join(app.getPath("userData"), "agent");
   const deviceDir = path.join(root, "device");
-  const workspaceDir = config.legacyDataDir || path.join(root, "workspace");
+  const workspaceDir = config.workspaceDir || config.legacyDataDir || path.join(root, "workspace");
   let dbPath = path.join(root, "console.db");
-  if (config.legacyDataDir) {
+  if (config.workspaceDir && existsSync(path.join(config.workspaceDir, ".data", "console.db"))) {
+    dbPath = path.join(config.workspaceDir, ".data", "console.db");
+  } else if (config.legacyDataDir) {
     const isolated = path.join(config.legacyDataDir, ".data", "console.db");
     const legacy = path.join(path.dirname(config.legacyDataDir), "data", "console.db");
     if (existsSync(isolated)) dbPath = isolated;
@@ -1457,6 +1463,135 @@ function agentDataDirs() {
   }
   mkdirSync(deviceDir, { recursive: true });
   return { root, deviceDir, workspaceDir, dbPath };
+}
+
+let migratingWorkspace = false;
+const IGNORED_DIR_ENTRIES = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
+
+function isSameOrNestedPath(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function countRegularFiles(dir: string): number {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORED_DIR_ENTRIES.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) total += countRegularFiles(full);
+    else if (entry.isFile() || entry.isSymbolicLink()) total += 1;
+  }
+  return total;
+}
+
+function canonicalPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return existsSync(resolved) ? realpathSync(resolved) : resolved;
+  } catch {
+    return resolved;
+  }
+}
+
+async function migrateWorkspaceTo(rawTarget: string): Promise<DesktopWorkspaceMigrationResult> {
+  if (migratingWorkspace) return { ok: false, error: "正在迁移工作区，请稍候" };
+  if (!managedHost || activeRole !== "agent") {
+    return { ok: false, error: "仅本机作为 AI 服务端运行时支持迁移工作区" };
+  }
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return { ok: false, error: "未指定目标文件夹" };
+
+  const prevWorkspaceDir = config.workspaceDir ?? null;
+  const { deviceDir, workspaceDir: rawSource } = agentDataDirs();
+  const source = canonicalPath(rawSource);
+  const canonDeviceDir = canonicalPath(deviceDir);
+  let target = canonicalPath(trimmed);
+
+  if (source === target) return { ok: false, error: "目标文件夹与当前工作区相同" };
+  if (isSameOrNestedPath(source, target)) return { ok: false, error: "不能迁移到当前工作区的子文件夹内" };
+  if (isSameOrNestedPath(target, source)) return { ok: false, error: "目标文件夹不能包含当前工作区" };
+  if (isSameOrNestedPath(target, canonDeviceDir) || isSameOrNestedPath(canonDeviceDir, target)) {
+    return { ok: false, error: "目标文件夹不能与设备身份目录重叠，请选择独立的文件夹" };
+  }
+
+  try {
+    mkdirSync(target, { recursive: true });
+    target = canonicalPath(target);
+    if (source === target) return { ok: false, error: "目标文件夹与当前工作区相同" };
+    if (isSameOrNestedPath(source, target)) return { ok: false, error: "不能迁移到当前工作区的子文件夹内" };
+    if (isSameOrNestedPath(target, source)) return { ok: false, error: "目标文件夹不能包含当前工作区" };
+    if (isSameOrNestedPath(target, canonDeviceDir) || isSameOrNestedPath(canonDeviceDir, target)) {
+      return { ok: false, error: "目标文件夹不能与设备身份目录重叠，请选择独立的文件夹" };
+    }
+    if (!statSync(target).isDirectory()) return { ok: false, error: "所选路径不是文件夹" };
+    const existing = readdirSync(target).filter((name) => !IGNORED_DIR_ENTRIES.has(name));
+    if (existing.length > 0) {
+      return { ok: false, error: "目标文件夹不为空，请选择空文件夹或在目录中新建子文件夹后再迁移" };
+    }
+    const probe = path.join(target, `.pca-write-probe-${crypto.randomBytes(4).toString("hex")}`);
+    writeFileSync(probe, "ok", "utf8");
+    rmSync(probe, { force: true });
+  } catch (err) {
+    return { ok: false, error: `目标文件夹不可写入：${err instanceof Error ? err.message : String(err)}` };
+  }
+
+  migratingWorkspace = true;
+  let copiedFiles = 0;
+  try {
+    hostStatus = "switching";
+    hostError = null;
+    broadcastDesktopState();
+
+    // 1. 优雅停止本地 Python 宿主，确保无文件写入竞争
+    await stopHost();
+
+    // 2. 跨卷安全复制并核验文件数量
+    if (existsSync(source)) {
+      const expected = countRegularFiles(source);
+      await cp(source, target, { recursive: true, preserveTimestamps: true, force: true });
+      copiedFiles = countRegularFiles(target);
+      if (copiedFiles < expected) {
+        throw new Error(`文件校验不一致（预期 ${expected} 项，实际复制 ${copiedFiles} 项）`);
+      }
+    }
+
+    // 3. 保存新路径并重启本地服务
+    config = { ...config, workspaceDir: target };
+    saveConfig(config);
+    await startHost(activeRole);
+    const live = currentDesktopState();
+    if (live.hostStatus !== "ready") {
+      throw new Error(live.error || "切换到新工作区后本地服务启动失败");
+    }
+
+    // 4. 仅在新目录服务确认就绪后，将原工作区安全移入废纸篓（保留可恢复性）
+    let trashedOld = false;
+    if (existsSync(source)) {
+      try {
+        await shell.trashItem(source);
+        trashedOld = true;
+      } catch (trashErr) {
+        console.warn("原工作区移入废纸篓失败（数据已安全保留在新目录）", trashErr);
+      }
+    }
+    return { ok: true, from: source, to: target, trashedOld, copiedFiles };
+  } catch (err) {
+    // 原子回滚：恢复旧配置、清理目标目录残留并拉回原服务
+    config = { ...config, workspaceDir: prevWorkspaceDir };
+    saveConfig(config);
+    try {
+      for (const entry of readdirSync(target)) {
+        if (!IGNORED_DIR_ENTRIES.has(entry)) rmSync(path.join(target, entry), { recursive: true, force: true });
+      }
+    } catch {
+      /* ignore rollback cleanup errors */
+    }
+    await startHost(activeRole).catch(() => {});
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    migratingWorkspace = false;
+  }
 }
 
 function readLanBindHost(deviceDir: string): string {
@@ -2401,6 +2536,29 @@ function setupIpc() {
     saveConfig(config);
     broadcastDesktopState();
     return currentDesktopState();
+  });
+  ipcMain.handle("pca:pick-workspace-folder", async (e) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    const opts: Electron.OpenDialogOptions = {
+      title: "选择新的工作区文件夹",
+      buttonLabel: "选择此文件夹",
+      defaultPath: path.dirname(agentDataDirs().workspaceDir),
+      properties: ["openDirectory", "createDirectory", "promptToCreate"],
+    };
+    const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    if (res.canceled || !res.filePaths[0]) return { cancelled: true };
+    return { cancelled: false, path: res.filePaths[0] };
+  });
+  ipcMain.handle("pca:migrate-workspace", async (e, targetDir: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return migrateWorkspaceTo(String(targetDir ?? ""));
+  });
+  ipcMain.handle("pca:open-workspace-folder", async (e) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    const dir = agentDataDirs().workspaceDir;
+    if (!existsSync(dir)) return { ok: false };
+    const err = await shell.openPath(dir);
+    return { ok: !err };
   });
   ipcMain.on("pca:close-prompt-shown", (e) => {
     if (!trusted(e)) return;

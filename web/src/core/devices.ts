@@ -996,7 +996,8 @@ export function getDesktopHostSnapshot() {
   if (!p.isDesktop || !p.getDesktopState) return NON_DESKTOP_SNAPSHOT;
   return desktopSnapshot;
 }
-export const useDesktopHostState = () => useSyncExternalStore(subscribeDesktopHost, getDesktopHostSnapshot);
+export const useDesktopHostState = () =>
+  useSyncExternalStore(subscribeDesktopHost, getDesktopHostSnapshot, getDesktopHostSnapshot);
 export async function setDesktopRole(role: DesktopRole): Promise<DesktopHostState> {
   const fn = platform().setRole;
   if (!fn) throw new Error("当前环境不支持切换本机角色");
