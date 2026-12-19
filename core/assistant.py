@@ -240,16 +240,16 @@ class Lookup:
                 self.refs["wiki", doc["path"]] = dict(kind="wiki", id=doc["path"], title=doc["title"])
             return docs
         if name == "list_wiki_tables":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
-                return {"error": "知识库插件已停用，无法查看数据表"}
+            if "query_wiki_table" not in self.ctx.registry().available():
+                return {"error": "多维表格插件已停用，无法查看数据表"}
             tables = wiki_tables.list_tables(self.ctx.workspace, actor=self.ctx.actor)
             self.steps.append(f"查看知识库数据表 {len(tables)} 张")
             for t in tables[:20]:
                 self.refs["wiki", f"table:{t['id']}"] = dict(kind="wiki", id=f"table:{t['id']}", title=t["title"])
             return {"total": len(tables), "tables": tables}
         if name == "query_wiki_table":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
-                return {"error": "知识库插件已停用，无法查询数据表"}
+            if "query_wiki_table" not in self.ctx.registry().available():
+                return {"error": "多维表格插件已停用，无法查询数据表"}
             try:
                 limit = int(args["limit"]) if args.get("limit", "").strip() else 20
                 res = wiki_tables.query_rows(
@@ -265,8 +265,8 @@ class Lookup:
             self.refs["wiki", f"table:{res['table_id']}"] = dict(kind="wiki", id=f"table:{res['table_id']}", title=res["title"])
             return res
         if name == "create_wiki_table":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
-                return {"error": "知识库插件已停用，无法创建数据表"}
+            if "query_wiki_table" not in self.ctx.registry().available():
+                return {"error": "多维表格插件已停用，无法创建数据表"}
             raw_fields = args.get("fields_json", "").strip()
             fields_list: list[dict] = []
             if raw_fields:
@@ -318,8 +318,8 @@ class Lookup:
                 "views": [{"id": v["id"], "name": v["name"], "layout": v.get("layout", "table")} for v in created.get("views") or []],
             }
         if name == "upsert_table_view":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
-                return {"error": "知识库插件已停用，无法配置数据表视图"}
+            if "query_wiki_table" not in self.ctx.registry().available():
+                return {"error": "多维表格插件已停用，无法配置数据表视图"}
             target = wiki_tables.resolve_table(self.ctx.workspace, args["table_id"], actor=self.ctx.actor)
             if target is None:
                 return {"error": f"未找到数据表：{args['table_id']}"}
@@ -348,7 +348,8 @@ class Lookup:
             self.refs["wiki", f"table:{updated['id']}"] = dict(kind="wiki", id=f"table:{updated['id']}", title=updated["title"])
             return {"ok": True, "table_id": updated["id"], "title": updated["title"], "view": view}
         if name == "embed_table_in_wiki":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
+            avail = self.ctx.registry().available()
+            if "search_wiki" not in avail:
                 return {"error": "知识库插件已停用，无法写入文档"}
             raw_src = args.get("source", "").strip()
             embed_spec: dict[str, object] = {}
@@ -356,6 +357,8 @@ class Lookup:
                 embed_spec["source"] = "contacts"
                 src_title = "联系人档案"
             else:
+                if "query_wiki_table" not in avail:
+                    return {"error": "多维表格插件已停用，无法嵌入数据表"}
                 target = wiki_tables.resolve_table(self.ctx.workspace, raw_src, actor=self.ctx.actor)
                 if target is None:
                     return {"error": f"未找到数据表：{raw_src}"}
@@ -437,8 +440,8 @@ class Lookup:
             self.refs["wiki", rel] = dict(kind="wiki", id=rel, title=final_title)
             return {"ok": True, "path": rel, "title": final_title, "embedded": embed_spec}
         if name == "add_wiki_table_field":
-            if "search_wiki" not in self.ctx.registry().available() and "query_wiki_table" not in self.ctx.registry().available():
-                return {"error": "知识库插件已停用，无法修改数据表字段"}
+            if "query_wiki_table" not in self.ctx.registry().available():
+                return {"error": "多维表格插件已停用，无法修改数据表字段"}
             target = wiki_tables.resolve_table(self.ctx.workspace, args["table_id"], actor=self.ctx.actor)
             if target is None:
                 return {"error": f"未找到数据表：{args['table_id']}"}

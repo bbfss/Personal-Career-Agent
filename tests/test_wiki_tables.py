@@ -429,3 +429,59 @@ def test_wiki_table_plugins_views_formats_body_and_assistant_embed(general_clien
     doc_body = c.get("/api/wiki/doc", params={"path": overview["path"]}).json()["body"]
     assert "```table-view" in doc_body and "wiki_table:projects" in doc_body and '"kanban"' in doc_body
 
+
+def test_tables_plugin_gating_catalog_and_assistant(general_client, monkeypatch):
+    c = general_client
+    S = c.app.state.pca
+    cid = c.post("/api/contacts", json={"name": "赵女士"}).json()["id"]
+    c.post("/api/wiki/doc", json={"title": "公司介绍", "body": "# 公司介绍\n\n通用服务说明。"})
+    c.post("/api/wiki/tables", json={
+        "id": "orders",
+        "title": "订单台账",
+        "fields": [
+            {"name": "item", "label": "商品", "type": "string", "ai_access": "read"},
+            {"name": "status", "label": "状态", "type": "enum", "options": ["待处理", "已完成"], "ai_access": "write"},
+        ],
+    })
+
+    # 默认启用多维表格插件：动态目录同时包含文档与数据表
+    ctx = ToolContext(S.ws, S.store, plugins=S.plugins, contact_id=cid, actor="agent")
+    staff = agent_loop.staff_of(ctx, cid)
+    tc_on = agent_loop.turn_context(ctx, cid, staff, contact_profile_update="称呼：赵女士")
+    assert "公司介绍" in tc_on and "订单台账" in tc_on
+
+    # 停用多维表格插件后：目录不再暴露数据表，但保留文档；老板助理无法操作数据表
+    assert c.post("/api/plugins/tables/disable").status_code == 200
+    tc_off = agent_loop.turn_context(ctx, cid, staff, contact_profile_update="称呼：赵女士")
+    assert "公司介绍" in tc_off and "订单台账" not in tc_off
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    seen_tool_results = []
+
+    def fake_chat(messages, **kwargs):
+        for m in messages:
+            if m.get("role") == "tool":
+                seen_tool_results.append(m.get("content", ""))
+        if not seen_tool_results:
+            return {"role": "assistant", "tool_calls": [{
+                "id": "c1",
+                "function": {
+                    "name": "create_wiki_table",
+                    "arguments": json.dumps({"title": "停用测试表"}, ensure_ascii=False),
+                },
+            }]}
+        return {"role": "assistant", "content": "多维表格插件当前已停用。"}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    res = c.post("/api/assistant/messages", json={"text": "帮我建一张停用测试表"})
+    assert res.status_code == 200
+    assert any("多维表格插件已停用" in r for r in seen_tool_results)
+    assert all(t["title"] != "停用测试表" for t in c.get("/api/wiki/tables").json())
+
+    # 重新启用后恢复
+    assert c.post("/api/plugins/tables/enable").status_code == 200
+    tc_restored = agent_loop.turn_context(ctx, cid, staff, contact_profile_update="称呼：赵女士")
+    assert "公司介绍" in tc_restored and "订单台账" in tc_restored
+
+

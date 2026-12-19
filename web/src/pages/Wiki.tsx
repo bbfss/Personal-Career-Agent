@@ -1,6 +1,6 @@
 // 知识库：左侧分类与文档目录，右侧阅读或编辑；手机为「目录 → 阅读 → 编辑」
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Table2, Tags, Trash2, Undo2, Users, X } from "lucide-react";
+import { ArrowDown, ArrowUp, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, Network, Pencil, Plus, Search, Table2, Tags, Trash2, Undo2, Users, X } from "lucide-react";
 import {
   adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
   legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, resolveListSelection, routeWriteScope, supports, useConnections,
@@ -15,6 +15,7 @@ import {
 import { Field, WriteTargetField } from "./Inbox";
 import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 import { NewTableModal, WikiTablePane } from "./WikiTable";
+import { Floating, MenuItem } from "../components/DataTable";
 
 const ContactsView = lazy(() => import("./Contacts"));
 const CONTACTS_TABLE_ROUTE = "table:__contacts__";
@@ -32,22 +33,29 @@ interface Draft { base: WikiDoc | null; title: string; category: string; agent_a
 const drafts = new Map<string, Draft>();
 const draftKey = (conn: DeviceConn, path: string) => `${conn.identityKey}\u0000${path}`;
 
-interface Library { entries: WikiEntry[]; categories: WikiCategoriesPayload; tables: WikiTableSummary[] }
+interface Library { entries: WikiEntry[]; categories: WikiCategoriesPayload; tables: WikiTableSummary[]; tablesEnabled: boolean }
 
-/** 每台设备的目录与分类 */
+/** 每台设备的目录、分类与多维表格插件状态 */
 const LIBRARY: ResourceSpec<Library> = {
-  stale: (e) => e.type === "wiki" && !e.table_row,
+  stale: (e) => (e.type === "wiki" && !e.table_row) || (e.type === "plugin" && (!e.id || e.id === "tables")),
   async load(conn) {
     if (supports(conn, "wiki_write_v1")) {
-      const [entries, categories, tables] = await Promise.all([
+      const hasTablesCap = supports(conn, "wiki_tables_v1") === true;
+      const [entries, categories, tables, tablesEnabled] = await Promise.all([
         conn.client.wiki(),
         conn.client.wikiCategories(),
-        supports(conn, "wiki_tables_v1") ? conn.client.wikiTables().catch(() => []) : Promise.resolve([]),
+        hasTablesCap ? conn.client.wikiTables().catch(() => []) : Promise.resolve([]),
+        hasTablesCap
+          ? conn.client.plugins().then((list) => {
+            const p = list.find((item) => item.id === "tables");
+            return p ? p.status === "enabled" : true;
+          }).catch(() => true)
+          : Promise.resolve(false),
       ]);
-      return { entries, categories, tables };
+      return { entries, categories, tables, tablesEnabled };
     }
     const entries = (await conn.client.wiki()).map((e) => adaptLegacyWiki(e));
-    return { entries, categories: { revision: "", items: legacyWikiCategories(entries) }, tables: [] };
+    return { entries, categories: { revision: "", items: legacyWikiCategories(entries) }, tables: [], tablesEnabled: false };
   },
 };
 /** 每台设备各自搜索，先返回的先显示 */
@@ -78,8 +86,10 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     [search.sources],
   );
   const [managing, setManaging] = useState(false);
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [creatingTable, setCreatingTable] = useState(false);
   const [editing, setEditing] = useState(false);
+  const createBtnRef = useRef<HTMLButtonElement>(null);
   const md = useMedia("(min-width: 768px)");
 
   const queue = useCompanyProposals("wiki_fact");
@@ -119,10 +129,15 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   const conn = connections.find((c) => c.key === device);
   const identity = conn?.identityKey ?? device;
   const tableTargetConn = useMemo(() => {
+    const canTable = (c: DeviceConn) => {
+      if (!canWriteWiki(c) || supports(c, "wiki_tables_v1") !== true) return false;
+      const lib = sources.find((s) => s.conn.key === c.key)?.data;
+      return lib ? lib.tablesEnabled : true;
+    };
     const preferred = connections.find((c) => c.key === (conn && canWriteWiki(conn) ? device : create.defaultDevice));
-    if (preferred && canWriteWiki(preferred) && supports(preferred, "wiki_tables_v1")) return preferred;
-    return conns.find((c) => canWriteWiki(c) && supports(c, "wiki_tables_v1")) ?? null;
-  }, [connections, conns, conn, device, create.defaultDevice]);
+    if (preferred && canTable(preferred)) return preferred;
+    return conns.find(canTable) ?? null;
+  }, [connections, conns, conn, device, create.defaultDevice, sources]);
   useEffect(() => {
     if (!routeId || routeId === NEW_DOC || pending) return;
     lastRead.delete(identity);
@@ -140,10 +155,20 @@ export default function Wiki({ routeId }: { routeId?: string }) {
             <h1 className="mr-auto text-[15px] font-semibold">知识库</h1>
             {create.canCreate && <>
               <button type="button" className="icon-btn" aria-label="管理分类" title="管理分类" onClick={() => setManaging(true)}><Tags className="h-4 w-4" aria-hidden /></button>
-              {tableTargetConn && (
-                <button type="button" className="icon-btn" aria-label="新建数据表" title="新建数据表" onClick={() => setCreatingTable(true)}><Table2 className="h-4 w-4" aria-hidden /></button>
+              {tableTargetConn ? (
+                <button
+                  ref={createBtnRef}
+                  type="button"
+                  className="btn-outline"
+                  aria-haspopup="menu"
+                  aria-expanded={createMenuOpen}
+                  onClick={() => setCreateMenuOpen((v) => !v)}
+                >
+                  <Plus className="h-4 w-4" aria-hidden />新建<ChevronDown className="h-3.5 w-3.5 text-muted" aria-hidden />
+                </button>
+              ) : (
+                <a className="btn-outline" href={newHref}><Plus className="h-4 w-4" aria-hidden />新建文档</a>
               )}
-              <a className="btn-outline" href={newHref}><Plus className="h-4 w-4" aria-hidden />新建文档</a>
             </>}
           </div>
           <div className="px-3 pb-2 pt-3">
@@ -244,7 +269,14 @@ export default function Wiki({ routeId }: { routeId?: string }) {
               </section>
               {!entries.length && !tables.length
                 ? <SourceEmpty sources={sources} icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
-                  {create.canCreate && <a className="btn-outline mt-1" href={newHref}>新建文档</a>}
+                  {create.canCreate && (
+                    <div className="mt-1 flex items-center justify-center gap-2">
+                      <a className="btn-outline" href={newHref}>新建文档</a>
+                      {tableTargetConn && (
+                        <button type="button" className="btn-outline" onClick={() => setCreatingTable(true)}>新建多维表格</button>
+                      )}
+                    </div>
+                  )}
                 </SourceEmpty>
                 : groups.map((g) => <CategoryGroup key={g.name} name={g.name || UNSORTED} docs={g.docs} isCurrent={isCurrent} locked={editing} flat={groups.length === 1 && !g.name} />)}
             </>}
@@ -283,6 +315,14 @@ export default function Wiki({ routeId }: { routeId?: string }) {
       {managing && <CategoryDialog preferred={conn && canWriteWiki(conn) ? device : create.defaultDevice} sources={sources}
         onRetry={(c) => void reload(c)} onClose={() => setManaging(false)}
         onSaved={(target, categories) => { update(target, (library) => ({ ...library, categories })); void reload(target); setManaging(false); }} />}
+      {createMenuOpen && tableTargetConn && (
+        <Floating anchor={createBtnRef.current} onClose={() => setCreateMenuOpen(false)} width={184} label="新建知识库内容">
+          <div role="menu" className="space-y-0.5">
+            <MenuItem icon={FileText} onClick={() => { setCreateMenuOpen(false); go("wiki", NEW_DOC, create.defaultDevice); }}>新建文档</MenuItem>
+            <MenuItem icon={Table2} onClick={() => { setCreateMenuOpen(false); setCreatingTable(true); }}>新建多维表格</MenuItem>
+          </div>
+        </Floating>
+      )}
       {creatingTable && tableTargetConn && (
         <NewTableModal
           conn={tableTargetConn}

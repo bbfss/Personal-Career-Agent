@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Navigation,
   ScrollText,
+  Table2,
   User,
   UserCog,
   Wrench,
@@ -22,6 +23,8 @@ const TOOLS: Record<string, { label: string; icon: LucideIcon }> = {
   update_customer_profile: { label: "更新客户档案", icon: UserCog },
   search_wiki: { label: "检索知识库", icon: BookOpen },
   read_wiki: { label: "阅读知识文档", icon: FileText },
+  query_wiki_table: { label: "查询多维表格", icon: Table2 },
+  upsert_wiki_table_row: { label: "登记表格记录", icon: Table2 },
   // 旧工具名：历史消息和岗位模块仍会用到
   get_rider_profile: { label: "读取客户档案", icon: User },
   update_rider_profile: { label: "更新客户档案", icon: UserCog },

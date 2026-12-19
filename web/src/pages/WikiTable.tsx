@@ -3,11 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ChevronLeft, Download, Network, Plus, Settings2, Table2, Trash2, X } from "lucide-react";
 import {
   AI_ACCESS_LABEL, ApiError, errCode, errText, formatValue, isEmptyValue, isUnconfirmed,
-  type DeviceConn, type FieldAiAccess, type FieldFormat, type FieldSpec, type TableView, type WikiCategory, type WikiTable, type WikiTableRow,
+  type DeviceConn, type FieldAiAccess, type FieldFormat, type FieldSpec, type TableLayoutId, type TableView, type WikiCategory, type WikiTable, type WikiTableRow,
 } from "../core";
-import { Empty, FieldInput, Modal, Select, SourceBadge, Switch, toast } from "../ui";
+import { cx, Empty, FieldInput, Modal, Select, SourceBadge, Switch, toast } from "../ui";
 import DataTable, { colKind, type DataCol, type DataTableViewHandle } from "../components/DataTable";
-import { FIELD_FORMAT_OPTIONS, SidePeekDrawer } from "../components/TablePlugins";
+import { FIELD_FORMAT_OPTIONS, LAYOUT_BY_ID, LAYOUT_PLUGINS, SidePeekDrawer } from "../components/TablePlugins";
 import { Field } from "./Inbox";
 
 const FIELD_TYPE_OPTIONS: { value: FieldSpec["type"]; label: string }[] = [
@@ -799,12 +799,13 @@ export function NewTableModal({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("");
+  const [initialLayout, setInitialLayout] = useState<TableLayoutId>("table");
   const [agentAccess, setAgentAccess] = useState(true);
   const [defaultAiAccess, setDefaultAiAccess] = useState<FieldAiAccess>("read");
-  const [cols, setCols] = useState<{ label: string; type: FieldSpec["type"] }[]>([
-    { label: "名称", type: "string" },
-    { label: "状态", type: "string" },
-    { label: "备注", type: "string" },
+  const [cols, setCols] = useState<{ label: string; type: FieldSpec["type"]; optionsText: string }[]>([
+    { label: "名称", type: "string", optionsText: "" },
+    { label: "状态", type: "enum", optionsText: "待处理, 进行中, 已完成" },
+    { label: "备注", type: "string", optionsText: "" },
   ]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -812,10 +813,37 @@ export function NewTableModal({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim()) { setErr("表格名称不能为空"); return; }
-    const fields = cols
-      .map((c) => ({ label: c.label.trim(), type: c.type, ai_access: defaultAiAccess }))
-      .filter((c) => c.label);
+    const fields: Partial<FieldSpec>[] = [];
+    for (const c of cols) {
+      const label = c.label.trim();
+      if (!label) continue;
+      if (c.type === "enum") {
+        const options = [...new Set(c.optionsText.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean))];
+        if (!options.length) {
+          setErr(`请为「${label}」填写至少一个选项`);
+          return;
+        }
+        fields.push({ label, type: c.type, options, ai_access: defaultAiAccess });
+      } else {
+        fields.push({ label, type: c.type, ai_access: defaultAiAccess });
+      }
+    }
     if (!fields.length) { setErr("至少保留一个字段"); return; }
+    const views: Partial<TableView>[] | undefined = initialLayout === "table" ? undefined : (() => {
+      const firstEnum = fields.find((f) => f.type === "enum");
+      const firstDate = fields.find((f) => f.type === "date");
+      const meta = LAYOUT_BY_ID[initialLayout];
+      return [
+        {
+          id: "default",
+          name: `${meta.label}视图`,
+          layout: initialLayout,
+          ...(initialLayout === "board" && firstEnum?.label ? { group_by: firstEnum.label } : {}),
+          ...(initialLayout === "calendar" && firstDate?.label ? { date_field: firstDate.label } : {}),
+        },
+        { id: "table", name: "表格视图", layout: "table" as const },
+      ];
+    })();
     setBusy(true);
     setErr("");
     try {
@@ -825,8 +853,9 @@ export function NewTableModal({
         category,
         agent_access: agentAccess,
         fields,
+        ...(views ? { views } : {}),
       });
-      toast("数据表已创建", "ok");
+      toast("多维表格已创建", "ok");
       onCreated(created);
     } catch (ex) {
       setErr(errText(ex));
@@ -835,11 +864,11 @@ export function NewTableModal({
   };
 
   return (
-    <Modal open onClose={() => !busy && onClose()} title="新建数据表">
+    <Modal open onClose={() => !busy && onClose()} title="新建多维表格" width={540}>
       <form className="space-y-3" onSubmit={submit}>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         <Field label="表格名称">
-          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：到访登记表、价目台账" maxLength={60} autoFocus disabled={busy} />
+          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：订单台账、到访登记、项目进度" maxLength={60} autoFocus disabled={busy} />
         </Field>
         <Field label="用途说明（可选）">
           <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} disabled={busy} />
@@ -849,6 +878,31 @@ export function NewTableModal({
             <Select value={category} onChange={setCategory} options={[{ value: "", label: "未分类" }, ...categories.map((c) => ({ value: c.id, label: c.name }))]} disabled={busy} />
           </Field>
         )}
+        <Field label="默认视图">
+          <div className="grid grid-cols-4 gap-1.5" role="radiogroup" aria-label="默认视图">
+            {LAYOUT_PLUGINS.map((p) => {
+              const Icon = p.icon;
+              const on = initialLayout === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  disabled={busy}
+                  onClick={() => setInitialLayout(p.id)}
+                  className={cx(
+                    "flex items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[12.5px] font-medium transition-colors",
+                    on ? "border-primary bg-primary/10 text-primary" : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span>{p.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Field>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[12px] font-medium text-muted">初始字段</span>
@@ -856,39 +910,54 @@ export function NewTableModal({
               type="button"
               className="btn-ghost h-6 px-1.5 text-[12px]"
               disabled={busy}
-              onClick={() => setCols((cur) => [...cur, { label: "", type: "string" }])}
+              onClick={() => setCols((cur) => [...cur, { label: "", type: "string", optionsText: "" }])}
             >
               <Plus className="h-3 w-3" aria-hidden />加一列
             </button>
           </div>
           {cols.map((col, idx) => (
-            <div key={idx} className="flex items-center gap-1.5">
-              <input
-                className="input h-8 flex-1"
-                value={col.label}
-                placeholder="字段名称"
-                maxLength={40}
-                disabled={busy}
-                onChange={(e) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))}
-              />
-              <div className="w-28 shrink-0">
-                <Select
-                  value={col.type}
-                  onChange={(v) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, type: v as FieldSpec["type"] } : x)))}
-                  options={FIELD_TYPE_OPTIONS.filter((o) => o.value !== "enum")}
+            <div key={idx} className="space-y-1">
+              <div className="flex items-center gap-1.5">
+                <input
+                  className="input h-8 flex-1"
+                  value={col.label}
+                  placeholder="字段名称"
+                  maxLength={40}
                   disabled={busy}
+                  onChange={(e) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))}
                 />
+                <div className="w-28 shrink-0">
+                  <Select
+                    value={col.type}
+                    onChange={(v) => setCols((cur) => cur.map((x, i) => (i === idx ? {
+                      ...x,
+                      type: v as FieldSpec["type"],
+                      optionsText: v === "enum" && !x.optionsText ? "待处理, 进行中, 已完成" : x.optionsText,
+                    } : x)))}
+                    options={FIELD_TYPE_OPTIONS}
+                    disabled={busy}
+                  />
+                </div>
+                {cols.length > 1 && (
+                  <button
+                    type="button"
+                    className="icon-btn h-7 w-7 shrink-0"
+                    aria-label="移除该列"
+                    disabled={busy}
+                    onClick={() => setCols((cur) => cur.filter((_, i) => i !== idx))}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden />
+                  </button>
+                )}
               </div>
-              {cols.length > 1 && (
-                <button
-                  type="button"
-                  className="icon-btn h-7 w-7 shrink-0"
-                  aria-label="移除该列"
+              {col.type === "enum" && (
+                <input
+                  className="input h-7 text-[12px]"
+                  value={col.optionsText}
+                  placeholder="单选选项，用逗号分隔，如：待处理, 进行中, 已完成"
                   disabled={busy}
-                  onClick={() => setCols((cur) => cur.filter((_, i) => i !== idx))}
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden />
-                </button>
+                  onChange={(e) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, optionsText: e.target.value } : x)))}
+                />
               )}
             </div>
           ))}

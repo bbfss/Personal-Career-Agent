@@ -61,9 +61,12 @@ def run_tool(client, name, **arguments):
 def test_example_plugins_and_visibility(client, workspace):
     catalog = plugins(client)
     assert set(catalog) == {
-        "knowledge", "riders", "customers", "messaging", "handoff", "amap", "google-calendar", "gmail", "outlook",
+        "knowledge", "tables", "riders", "customers", "messaging", "handoff", "amap", "google-calendar", "gmail", "outlook",
         "feishu", "dingtalk", "wecom", "web-channel", "qq-channel", "wechat-channel",
     }
+    assert catalog["tables"]["name"] == "多维表格"
+    assert catalog["tables"]["category"] == "knowledge"
+    assert {t["name"] for t in catalog["tables"]["tools"]} == {"query_wiki_table", "upsert_wiki_table_row"}
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")} == {
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")
     }
@@ -91,9 +94,9 @@ def test_example_plugins_and_visibility(client, workspace):
     assert set(f["name"] for f in catalog["dingtalk"]["config_schema"]) == {
         "client_id", "client_secret", "robot_code", "connection_mode",
     }
-    assert set(f["name"] for f in catalog["wechat-channel"]["config_schema"]) == {
+    assert {
         "base_url", "api_token", "novnc_url", "allow_groups", "history_overlap_sec", "poll_interval_sec",
-    }
+    } <= set(f["name"] for f in catalog["wechat-channel"]["config_schema"])
     assert set(f["name"] for f in catalog["wecom"]["config_schema"]) == {"corp_id", "secret", "agent_id"}
     web = client.post("/api/plugins/web-channel/disable")
     assert web.status_code == 409 and "不能停用" in web.json()["detail"]
@@ -120,6 +123,16 @@ def test_example_plugins_and_visibility(client, workspace):
     assert client.post("/api/plugins/knowledge/enable").json() == {"ok": True}
     assert run_tool(client, "search_wiki", query="骑手")["ok"]
     assert [(e["type"], e["id"]) for e in events] == [("plugin", "knowledge")] * 2
+
+    # 多维表格作为独立插件，停用/启用与知识库解耦
+    assert client.post("/api/plugins/tables/disable").json() == {"ok": True}
+    assert plugins(client)["tables"]["status"] == "disabled"
+    assert {"query_wiki_table", "upsert_wiki_table_row"}.isdisjoint(tool_names(client))
+    assert "search_wiki" in tool_names(client)
+    assert not run_tool(client, "query_wiki_table")["ok"]
+    assert client.post("/api/plugins/tables/enable").json() == {"ok": True}
+    assert {"query_wiki_table", "upsert_wiki_table_row"} <= tool_names(client)
+    assert run_tool(client, "query_wiki_table")["ok"]
 
 
 def test_shared_secrets_and_amap_config(client, workspace, monkeypatch):

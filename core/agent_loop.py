@@ -325,12 +325,18 @@ def _wiki_doc_title(doc: Any) -> str:
     return ""
 
 
-def wiki_catalog_summary(ctx: ToolContext, *, max_items: int = 40) -> str:
+def wiki_catalog_summary(
+    ctx: ToolContext,
+    *,
+    max_items: int = 40,
+    include_docs: bool = True,
+    include_tables: bool = True,
+) -> str:
     """汇总当前 AI 可读的知识库标题与数据表目录，仅用于每轮动态区附加，不进入静态 System Prompt。"""
     from . import wiki_tables
 
-    docs = ctx.workspace.wiki_docs(actor="agent", metadata_only=True)
-    tables = wiki_tables.list_tables(ctx.workspace, actor="agent")
+    docs = ctx.workspace.wiki_docs(actor="agent", metadata_only=True) if include_docs else []
+    tables = wiki_tables.list_tables(ctx.workspace, actor="agent") if include_tables else []
     if not docs and not tables:
         return ""
     wiki_root = ctx.workspace.wiki_dir
@@ -378,6 +384,7 @@ def turn_context(
     contact_profile_update: str | None = None,
     wiki_catalog: str | None = None,
     has_wiki_search_tool: bool | None = None,
+    has_wiki_table_tool: bool | None = None,
     reply_rhythm: str = "",
     turn_instruction: str = "",
     context_messages: Sequence[dict[str, Any]] | None = None,
@@ -387,12 +394,20 @@ def turn_context(
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
     if wiki_catalog is None:
-        can_search_wiki = (
-            has_wiki_search_tool
-            if has_wiki_search_tool is not None
-            else bool({"search_wiki", "query_wiki_table"} & {t["function"]["name"] for t in tools_for(ctx, staff)})
+        if has_wiki_search_tool is None and has_wiki_table_tool is None:
+            avail_names = {t["function"]["name"] for t in tools_for(ctx, staff)}
+            inc_docs = "search_wiki" in avail_names
+            inc_tables = "query_wiki_table" in avail_names
+        elif has_wiki_table_tool is None:
+            inc_docs = bool(has_wiki_search_tool)
+            inc_tables = bool(has_wiki_search_tool)
+        else:
+            inc_docs = bool(has_wiki_search_tool)
+            inc_tables = bool(has_wiki_table_tool)
+        wiki_catalog = (
+            wiki_catalog_summary(ctx, include_docs=inc_docs, include_tables=inc_tables)
+            if (inc_docs or inc_tables) else ""
         )
-        wiki_catalog = wiki_catalog_summary(ctx) if can_search_wiki else ""
     return render_turn_context(
         "external",
         preset=ctx.workspace.preset,
@@ -1262,13 +1277,15 @@ def _prepare_turn(
     )
     prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile,
                            voice_profile=voice_profile)
+    tool_names_set = {t["function"]["name"] for t in tools}
     dynamic_ctx = turn_context(
         ctx,
         contact_id,
         staff,
         query=last_user,
         contact_profile_update=profile_update,
-        has_wiki_search_tool=bool({"search_wiki", "query_wiki_table"} & {t["function"]["name"] for t in tools}),
+        has_wiki_search_tool="search_wiki" in tool_names_set,
+        has_wiki_table_tool="query_wiki_table" in tool_names_set,
         reply_rhythm=rhythm,
         context_messages=hist,
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
