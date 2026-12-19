@@ -15,6 +15,15 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "models-unified-wechat-slim-and-workspace-migration", area: "界面", title: "统一模型设置页风格、精简微信渠道卡片与工作区目录一键迁移",
+    points: [
+      "按 T3 Code 一体化卡片语言重设计「对话模型」「向量模型」「学习模型」及编辑子页：统一 760px 单列分组卡片、极简顶栏摘要与等宽模型元信息，去除冗余说明与多余装饰，并保留严格的设备范围筛选",
+      "精简微信渠道浮起设置卡片：顶部收敛为单行在线状态条，主表单与飞书/钉钉统一仅保留高频基本设置，6 项防风控发送节奏参数（沿用统一默认安全值）、接入方式与设备解绑/重置密钥统一折叠进「高级设置」",
+      "桌面端「状态与诊断 › 健康状态 › 工作区路径」新增一键「打开」与「迁移目录」：选择新的空文件夹后自动优雅停止本地服务、跨卷复制并校验全部工作区文件、切换配置重启验证就绪后再将原目录安全移入废纸篓，失败自动回滚",
+    ],
+    commits: [],
+  },
+  {
     id: "settings-scope-channels-and-security-redesign", area: "界面", title: "设置设备筛选修复、渠道秒出预热与「访问与安全」分层卡片重设计",
     points: [
       "修复设置右上角设备筛选器：多设备在线默认显示「全部设备」并与全局范围同步，切换到具体设备后对话模型、向量模型、学习模型、渠道、MCP 与插件均严格按所选设备筛选展示，不再串显其他设备数据",
@@ -454,6 +463,14 @@ const UPDATES: Update[] = [
 ];
 
 const PREVIEWS: Preview[] = [
+  {
+    id: "zero-config-device-discovery-and-code-pair", tag: "跨设备", stage: "环境连接", title: "附近设备自动发现与设备码连接", status: "开发中",
+    points: [
+      "支持同局域网（UDP/mDNS）与同 Tailscale 网络（自动识别在线 Peer）自动发现 ServiceAgent 设备，点击设备卡片确认即连，不再手动填写 IP、端口或域名",
+      "新增类似 UU 远程的 9 位本机设备码与 6 位可刷新动态访问密码：被连端软件内直接展示并支持一键复制，连接端只需输入设备码与密码即可自动择优直连或走加密云中继",
+      "将面向开发者的手动直连地址与 SSH 端口转发收进底部折叠入口，大幅降低非技术人员的多设备配对门槛",
+    ],
+  },
   {
     id: "oauth-wechat-qq", tag: "登录", stage: "第三方应用", title: "微信与 QQ 第三方快捷登录上线", status: "计划中",
     points: [

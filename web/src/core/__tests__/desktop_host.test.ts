@@ -336,3 +336,37 @@ describe("DeviceScopeSelect online-only visibility", () => {
     expect(allowAllHtml).toContain("全部设备");
   });
 });
+
+describe("desktop workspace path migration platform wiring", () => {
+  it("exposes pickWorkspaceFolder, migrateWorkspace, and openWorkspaceFolder on desktop platform", async () => {
+    const pickWorkspaceFolder = vi.fn(async () => ({ cancelled: false, path: "/Volumes/SSD/ServiceAgentWorkspace" }));
+    const migrateWorkspace = vi.fn(async (targetDir: string) => ({
+      ok: true,
+      from: "/Users/test/Library/Application Support/app/agent/workspace",
+      to: targetDir,
+      trashedOld: true,
+      copiedFiles: 42,
+    }));
+    const openWorkspaceFolder = vi.fn(async () => ({ ok: true }));
+
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        managedHost: true,
+        defaultApiBase: "http://127.0.0.1:8787",
+        pickWorkspaceFolder,
+        migrateWorkspace,
+        openWorkspaceFolder,
+      }),
+    );
+
+    const { platform } = await import("../platform");
+    const picked = await platform().pickWorkspaceFolder!();
+    expect(picked).toEqual({ cancelled: false, path: "/Volumes/SSD/ServiceAgentWorkspace" });
+    const migrated = await platform().migrateWorkspace!(picked.path!);
+    expect(migrated.ok).toBe(true);
+    expect(migrated.to).toBe("/Volumes/SSD/ServiceAgentWorkspace");
+    expect(migrated.copiedFiles).toBe(42);
+    expect(await platform().openWorkspaceFolder!()).toEqual({ ok: true });
+  });
+});

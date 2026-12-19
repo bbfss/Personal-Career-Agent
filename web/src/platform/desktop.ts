@@ -8,6 +8,7 @@ import type {
   DesktopRole,
   DesktopWeChatBridgeStartRequest,
   DesktopWeChatBridgeState,
+  DesktopWorkspaceMigrationResult,
   Platform,
   Ref,
   WindowTheme,
@@ -29,6 +30,9 @@ export interface PcaDesktop {
   getDesktopState?(): Promise<DesktopHostState>;
   setRole?(role: DesktopRole): Promise<DesktopHostState>;
   setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
+  pickWorkspaceFolder?(): Promise<{ cancelled: boolean; path?: string }>;
+  migrateWorkspace?(targetDir: string): Promise<DesktopWorkspaceMigrationResult>;
+  openWorkspaceFolder?(): Promise<{ ok: boolean }>;
   respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
   ackClosePrompt?(): void;
   ackQuitGuard?(hasUnsaved: boolean): void;
@@ -88,6 +92,9 @@ export function withDesktop(base: Platform, d: PcaDesktop | undefined = desktop)
     getDesktopState: d.getDesktopState ? () => d.getDesktopState!() : undefined,
     setRole: d.setRole ? (role) => d.setRole!(role) : undefined,
     setCloseBehavior: d.setCloseBehavior ? (behavior) => d.setCloseBehavior!(behavior) : undefined,
+    pickWorkspaceFolder: d.pickWorkspaceFolder ? () => d.pickWorkspaceFolder!() : undefined,
+    migrateWorkspace: d.migrateWorkspace ? (targetDir) => d.migrateWorkspace!(targetDir) : undefined,
+    openWorkspaceFolder: d.openWorkspaceFolder ? () => d.openWorkspaceFolder!() : undefined,
     respondClosePrompt: d.respondClosePrompt ? (action, remember) => d.respondClosePrompt!(action, remember) : undefined,
     ackClosePrompt: d.ackClosePrompt ? () => d.ackClosePrompt!() : undefined,
     ackQuitGuard: d.ackQuitGuard ? (hasUnsaved) => d.ackQuitGuard!(hasUnsaved) : undefined,

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
   useClient, useConnections, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type DeviceConn, type DeviceKey,
   type ProposalSettings, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings, type EmbeddingTest, type ModelKind, type ModelService,
   type ModelSettings, type ModelTest, type ResourceSpec,
 } from "../core";
 import { cx, DeviceBadge, Empty, errText, go, href, Modal, Popover, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, toast } from "../ui";
+import { SettingsRow, SettingsSection } from "../components/SettingsModal";
 import { kindSelectOptions, ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
@@ -70,20 +71,23 @@ const TAB_TARGET_ID: Record<Tab, string> = {
   proposals: "setting-models-proposals",
 };
 
-function ModelsPage({ tab, readOnly: readOnlyProp, targetDevice, children }: {
-  tab: Tab; readOnly?: boolean; targetDevice?: DeviceKey; children: ReactNode;
+/** 与「通用」「外观」「环境与账号」共用的设置页外框：760px 单列、分组卡片，标题交给弹窗面包屑 */
+function ModelsPage({ tab, readOnly: readOnlyProp, targetDevice, summary, showAdd = true, children }: {
+  tab: Tab; readOnly?: boolean; targetDevice?: DeviceKey; summary?: ReactNode; showAdd?: boolean; children: ReactNode;
 }) {
   const scope = useScope();
   const readOnly = readOnlyProp ?? scope.readOnly;
   const device = targetDevice ?? scope.device;
+  const action = tab === "proposals" ? null : readOnly ? <ReadOnlyBadge /> : showAdd ? <AddMenu tab={tab} device={device} /> : null;
   return <div className="h-full overflow-y-auto bg-app">
-    <div id={TAB_TARGET_ID[tab]} tabIndex={-1} className="page-content pt-6 outline-none sm:pt-8">
-      <header className="page-heading mb-5">
-        <h1 className="text-[20px] font-semibold tracking-tight">{TAB_TITLE[tab]}</h1>
-        <div className="flex items-center gap-2">
-          {readOnly ? <ReadOnlyBadge /> : tab !== "proposals" && <AddMenu tab={tab} device={device} />}
+    <div id={TAB_TARGET_ID[tab]} tabIndex={-1} className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-5 pb-12 pt-6 outline-none sm:px-8 sm:pt-7">
+      <h1 className="sr-only">{TAB_TITLE[tab]}</h1>
+      {(summary || action) && (
+        <div className="-mb-1 flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">{summary}</div>
+          {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
         </div>
-      </header>
+      )}
       {children}
     </div>
   </div>;
@@ -98,18 +102,18 @@ function AddMenu({ tab, device }: { tab: Exclude<Tab, "proposals">; device: Devi
   const [open, setOpen] = useState(false);
   const page = tab === "chat" ? "models" : "embeddings";
   return <div className="relative">
-    <button type="button" className="btn-primary" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-      <Plus className="h-4 w-4" />添加模型<ChevronDown className="h-3.5 w-3.5 opacity-80" />
+    <button type="button" className="btn-primary h-7 gap-1 pl-2 pr-2.5" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      <Plus className="h-3.5 w-3.5" strokeWidth={2.2} />添加模型<ChevronDown className="h-3 w-3 opacity-70" />
     </button>
-    <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-10 w-72">
+    <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-9 w-72">
       {(["local", "remote"] as const).map((kind) => {
         const Icon = KIND_ICON[kind];
         return <a key={kind} role="menuitem" tabIndex={-1} href={href(page, `new-${kind}`, device)} onClick={() => setOpen(false)}
-          className="flex items-start gap-3 rounded-md px-2.5 py-2 hover:bg-hover focus:bg-hover focus:outline-none">
-          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-hover text-muted"><Icon className="h-4 w-4" /></span>
+          className="flex items-center gap-3 rounded-md px-2 py-2 hover:bg-hover focus:bg-hover focus:outline-none">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-line/70 bg-sunken text-muted"><Icon className="h-3.5 w-3.5" strokeWidth={1.8} /></span>
           <span className="min-w-0">
-            <span className="block text-[13px] font-medium text-fg">{KIND_LABEL[kind]}模型</span>
-            <span className="block text-2xs text-muted">{ADD_HINT[tab][kind]}</span>
+            <span className="block text-[13px] font-medium leading-5 text-fg">{KIND_LABEL[kind]}模型</span>
+            <span className="block truncate text-2xs leading-4 text-muted">{ADD_HINT[tab][kind]}</span>
           </span>
         </a>;
       })}
@@ -117,14 +121,22 @@ function AddMenu({ tab, device }: { tab: Exclude<Tab, "proposals">; device: Devi
   </div>;
 }
 
-function KindGroup({ kind, count, children }: { kind: ModelKind; count: number; children: ReactNode }) {
-  const Icon = KIND_ICON[kind];
-  return <section aria-label={`${KIND_LABEL[kind]}模型`} className="mb-6 last:mb-0">
-    <h3 className="mb-1 flex items-center gap-1.5 text-2xs font-medium text-faint">
-      <Icon className="h-3.5 w-3.5" aria-hidden />{KIND_LABEL[kind]}<span className="tabular-nums">{count}</span>
-    </h3>
-    {children}
-  </section>;
+function CountPill({ n }: { n: number }) {
+  return <span className="rounded-md bg-sunken px-1.5 py-px text-[11px] font-medium tabular-nums leading-4 text-muted">{n}</span>;
+}
+
+function Chip({ children, tone }: { children: ReactNode; tone?: "primary" }) {
+  return <span className={cx(
+    "inline-flex h-[18px] shrink-0 items-center rounded px-1.5 text-[11px] font-medium leading-none",
+    tone === "primary" ? "bg-primary-soft text-primary" : "border border-line/80 text-muted",
+  )}>{children}</span>;
+}
+
+/** 本地 / 远程分组：与设置弹窗其他页同款卡片 */
+function KindSection({ kind, count, children }: { kind: ModelKind; count: number; children: ReactNode }) {
+  return <SettingsSection title={`${KIND_LABEL[kind]}模型`} titleAction={<CountPill n={count} />}>
+    <ul className="divide-y divide-line/55 overflow-hidden rounded-[11px]">{children}</ul>
+  </SettingsSection>;
 }
 
 function EmptyKinds({ page, title, readOnly: readOnlyProp, targetDevice }: {
@@ -133,41 +145,73 @@ function EmptyKinds({ page, title, readOnly: readOnlyProp, targetDevice }: {
   const scope = useScope();
   const readOnly = readOnlyProp ?? scope.readOnly;
   const device = targetDevice ?? scope.device;
-  return <div className="rounded-lg border border-dashed border-line px-6 py-12 text-center">
-    <p className="font-medium">{title}</p>
-    {!readOnly && <div className="mt-5 flex flex-wrap justify-center gap-2">
-      <a className="btn-outline" href={href(page, "new-local", device)}><Cpu className="h-4 w-4" />添加本地模型</a>
-      <a className="btn-outline" href={href(page, "new-remote", device)}><Globe className="h-4 w-4" />添加远程模型</a>
+  return <div className="flex flex-col items-center rounded-xl border border-line/70 bg-panel px-6 py-10 text-center shadow-[0_1px_2px_rgb(0_0_0/0.03)]">
+    <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-line/70 bg-sunken text-muted"><Server className="h-4 w-4" strokeWidth={1.8} aria-hidden /></span>
+    <p className="mt-3 text-[13.5px] font-medium text-fg">{title}</p>
+    {!readOnly && <div className="mt-4 flex flex-wrap justify-center gap-2">
+      <a className="btn-outline" href={href(page, "new-local", device)}><Cpu className="h-3.5 w-3.5" />添加本地模型</a>
+      <a className="btn-outline" href={href(page, "new-remote", device)}><Globe className="h-3.5 w-3.5" />添加远程模型</a>
     </div>}
   </div>;
 }
 
 function StatusDot({ tone, label }: { tone: Tone; label: string }) {
   return <span role="img" aria-label={label} title={label}
-    className={cx("h-2 w-2 shrink-0 rounded-full", tone === "ok" ? "bg-ok" : tone === "warn" ? "bg-warn" : "bg-line")} />;
+    className={cx("h-2 w-2 shrink-0 rounded-full", tone === "ok" ? "bg-ok" : tone === "warn" ? "bg-warn" : "bg-faint/50")} />;
+}
+
+function Syncing({ names }: { names: string[] }) {
+  return <span role="status" className="inline-flex items-center gap-1.5 text-2xs text-muted">
+    <Spinner className="h-3 w-3" />正在同步 {names.join("、")}…
+  </span>;
+}
+
+function SourceErrors({ failures, onRetry }: { failures: { conn: DeviceConn; error: string | null }[]; onRetry: (conn: DeviceConn) => void }) {
+  if (!failures.length) return null;
+  return <div className="flex flex-col gap-2">
+    {failures.map((s) => (
+      <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">
+        <span className="min-w-0 flex-1"><span className="font-medium">{s.conn.name}</span>：{s.error}</span>
+        <button type="button" className="text-action text-danger hover:text-danger" onClick={() => onRetry(s.conn)}>重试</button>
+      </p>
+    ))}
+  </div>;
 }
 
 function LoadState({ error, retry, loading, children }: { error: string; retry: () => void; loading: boolean; children: ReactNode }) {
-  if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 text-danger">{error}<button className="btn-outline" onClick={retry}>重试</button></p>;
-  if (loading) return <div className="py-10 text-center text-muted"><Spinner /></div>;
+  if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 rounded-lg bg-danger-soft px-3 py-2.5 text-[13px] text-danger">
+    <span className="min-w-0 flex-1">{error}</span><button className="btn-outline h-7" onClick={retry}>重试</button>
+  </p>;
+  if (loading) return <div className="flex justify-center py-12 text-muted"><Spinner /></div>;
   return <>{children}</>;
 }
 
-function EditorShell({ back, backLabel, title, form, busy, error, readOnly: readOnlyProp, badge, children }: {
-  back: string; backLabel: string; title: string; form: string; busy: boolean; error: string; readOnly?: boolean; badge?: ReactNode; children: ReactNode;
+/** 子页面顶栏：吸附在内容列顶部，与弹窗 48px 面包屑栏对齐但不另起整宽工具条 */
+function EditorShell({ back, backText, backLabel, title, form, busy, error, readOnly: readOnlyProp, badge, children }: {
+  back: string; backText: string; backLabel: string; title: string; form: string; busy: boolean; error: string; readOnly?: boolean; badge?: ReactNode; children: ReactNode;
 }) {
   const scope = useScope();
   const readOnly = readOnlyProp ?? scope.readOnly;
-  return <div className="flex h-full min-h-0 flex-col">
-    <header className="editor-bar">
-      <a href={back} className="icon-btn" aria-label={backLabel}><ArrowLeft className="h-4 w-4" /></a>
-      <h1 className="min-w-0 flex-1 truncate">{title}</h1>
-      {badge}
-      {readOnly && <ReadOnlyBadge />}
-      <button form={form} className="btn-primary" disabled={readOnly || busy}>{busy && <Spinner />}保存</button>
+  return <div className="h-full overflow-y-auto bg-app">
+    <header className="sticky top-0 z-20 bg-app/85 backdrop-blur-md">
+      <div className="mx-auto flex h-12 w-full max-w-[760px] items-center gap-2 px-5 sm:px-8">
+        <a href={back} aria-label={backLabel}
+          className="-ml-2 inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md pl-1 pr-2 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg">
+          <ChevronLeft className="h-4 w-4" aria-hidden />{backText}
+        </a>
+        <span aria-hidden className="h-4 w-px shrink-0 bg-line" />
+        <h1 className="min-w-0 truncate pl-1 text-[14px] font-semibold tracking-[-0.01em] text-fg">{title}</h1>
+        {badge}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {readOnly && <ReadOnlyBadge />}
+          <button form={form} className="btn-primary h-7 px-3" disabled={readOnly || busy}>{busy && <Spinner />}保存</button>
+        </div>
+      </div>
     </header>
-    {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
-    <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+    <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-5 pb-12 pt-3 sm:px-8">
+      {error && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-[13px] text-danger">{error}</p>}
+      {children}
+    </div>
   </div>;
 }
 
@@ -175,9 +219,11 @@ function DangerZone({ title, busy, onConfirm, name, detail }: { title: string; b
   const { readOnly } = useScope();
   const [open, setOpen] = useState(false);
   if (readOnly) return null;
-  return <section className="flex-row flex-wrap items-center justify-between gap-3">
-    <h2>{title}</h2>
-    <button type="button" className="btn-outline text-danger" disabled={busy} onClick={() => setOpen(true)}>{title}</button>
+  return <>
+    <SettingsSection title="危险操作">
+      <SettingsRow title={title} description={detail}
+        control={<button type="button" className="btn-outline h-7 text-danger" disabled={busy} onClick={() => setOpen(true)}>删除</button>} />
+    </SettingsSection>
     <Modal open={open} onClose={() => !busy && setOpen(false)} title={`删除「${name}」？`}>
       <p className="text-muted">{detail}</p>
       <div className="mt-4 flex justify-end gap-2">
@@ -185,7 +231,34 @@ function DangerZone({ title, busy, onConfirm, name, detail }: { title: string; b
         <button type="button" className="btn-danger" disabled={busy} onClick={() => onConfirm().finally(() => setOpen(false))}>{busy && <Spinner />}确认删除</button>
       </div>
     </Modal>
-  </section>;
+  </>;
+}
+
+/** 运行方式：紧凑分段切换，提示文字随当前选项显示在行说明里 */
+function KindPicker({ value, onChange }: { value: ModelKind; onChange: (k: ModelKind) => void }) {
+  return <div role="radiogroup" aria-label="运行方式" className="seg">
+    {(["local", "remote"] as const).map((kind) => {
+      const on = kind === value;
+      const Icon = KIND_ICON[kind];
+      return <button key={kind} type="button" role="radio" aria-checked={on} onClick={() => onChange(kind)}
+        className={cx("seg-item h-7 gap-1.5 px-2.5 text-[13px]", on && "seg-on")}>
+        <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" strokeWidth={1.8} aria-hidden />
+        {KIND_LABEL[kind]}{kind === "local" ? "运行" : "服务"}
+      </button>;
+    })}
+  </div>;
+}
+
+function KeyField({ source, value, onChange, clear, onClear, optional }: {
+  source?: "secrets" | "env" | "none"; value: string; onChange: (v: string) => void; clear: boolean; onClear: (v: boolean) => void; optional?: boolean;
+}) {
+  return <div className="flex flex-col gap-2 sm:col-span-2">
+    <Field label={`API Key${optional ? "（可选）" : ""} · ${SOURCE[source ?? "none"]}`}>
+      <input className="input" type="password" name="api_key" autoComplete="new-password" disabled={clear} value={value}
+        placeholder={source && source !== "none" ? "留空则保持不变" : undefined} onChange={(e) => onChange(e.target.value)} />
+    </Field>
+    {source === "secrets" && <label className="check-row text-muted"><input type="checkbox" checked={clear} onChange={(e) => { onClear(e.target.checked); if (e.target.checked) onChange(""); }} />保存时清除已写入的密钥</label>}
+  </div>;
 }
 
 // ---------------------------------------------------------------- 对话模型
@@ -248,41 +321,31 @@ function ChatModels({ routeId }: { routeId?: string }) {
   const failedSources = isMulti ? sources.filter((s) => s.error) : [];
   const pendingSources = isMulti ? sources.filter((s) => s.loading) : [];
   const singleError = !isMulti ? (singleSource?.error ?? "") : "";
+  const pendingNames = pendingSources.map((s) => s.conn.name);
+  const hasItems = !routeId && !!items?.length;
+  const showingEmpty = !routeId && !!items && !items.length && !pendingSources.length && !singleError;
 
-  return <ModelsPage tab="chat" readOnly={readOnly} targetDevice={defaultTarget}>
-    {failedSources.length > 0 && (
-      <div className="mb-4 flex flex-col gap-2">
-        {failedSources.map((s) => (
-          <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-2 text-2xs text-danger">
-            <span>{s.conn.name}：{s.error}</span>
-            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadSources(s.conn)}>重试</button>
-          </p>
-        ))}
-      </div>
-    )}
+  const summary = hasItems ? <>
+    <span className="tabular-nums">{items?.length} 个模型{isMulti && ` · ${activeConns.length} 台设备`}</span>
+    {pendingNames.length > 0 && <Syncing names={pendingNames} />}
+  </> : undefined;
+
+  return <ModelsPage tab="chat" readOnly={readOnly} targetDevice={defaultTarget} summary={summary} showAdd={!showingEmpty}>
+    <SourceErrors failures={failedSources} onRetry={(c) => void reloadSources(c)} />
     <LoadState error={singleError} retry={load} loading={routeId ? !!detailSource?.loading : !items}>
-      {routeId ? <Empty icon={<Server />} title="未找到模型服务"><a className="btn-outline" href={href("models", undefined, device)}>返回模型服务</a></Empty>
+      {routeId ? <Empty icon={<Server />} title="未找到模型服务"><a className="btn-outline" href={href("models", undefined, device)}>返回对话模型</a></Empty>
         : !items?.length ? (
           pendingSources.length > 0 ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-muted" role="status">
-              <Spinner className="h-4 w-4" />
-              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
-            </div>
+            <div className="flex justify-center py-12"><Syncing names={pendingNames} /></div>
           ) : (
             <EmptyKinds page="models" title="还没有对话模型" readOnly={readOnly} targetDevice={defaultTarget} />
           )
         )
         : <>
-          {pendingSources.length > 0 && (
-            <p className="mb-4 flex items-center gap-1.5 text-2xs text-muted" role="status">
-              <Spinner className="h-3 w-3" />
-              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
-            </p>
-          )}
           {(["local", "remote"] as const).map((k) => {
             const list = items.filter((item) => item.model.kind === k);
-            return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
-              <ul className="row-list border-t">{list.map((item) => (
+            return list.length > 0 && <KindSection key={k} kind={k} count={list.length}>
+              {list.map((item) => (
                 <ModelRow
                   key={`${item.deviceKey}:${item.model.id}`}
                   model={item.model}
@@ -290,8 +353,8 @@ function ChatModels({ routeId }: { routeId?: string }) {
                   targetConn={item.conn}
                   showDevice={isMulti}
                 />
-              ))}</ul>
-            </KindGroup>;
+              ))}
+            </KindSection>;
           })}
         </>}
     </LoadState>
@@ -308,31 +371,36 @@ function ModelRow({ model, users, targetConn, showDevice }: {
   const [result, setResult] = useState<ModelTest>();
   const [testing, setTesting] = useState(false);
   const [tone, label] = modelTone(model);
-  return <li className="row-item">
-    <div className="flex items-center gap-3">
-      <a href={href("models", model.id, device)} className="row-link">
+  const off = model.enabled === false;
+  return <li>
+    <div className="relative flex items-center gap-3 px-4 py-2.5 transition-colors duration-100 hover:bg-hover/50">
+      {/* 整行可点进入编辑；测试按钮浮在链接覆盖层之上 */}
+      <a href={href("models", model.id, device)}
+        className="flex min-w-0 flex-1 items-center gap-3 outline-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-primary/40">
         <StatusDot tone={tone} label={label} />
         <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-medium">{model.label}</span>
-            {showDevice && targetConn && <DeviceBadge name={targetConn.name} platform={targetConn.platform} className="max-w-[160px]" />}
-            {model.service_tier && <span className="quiet-badge">{model.service_tier === "priority" ? "Fast" : model.service_tier}</span>}
-            {model.supports_lora && <span className="quiet-badge">LoRA</span>}
-            {model.enabled === false && <span className="quiet-badge">已停用</span>}
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className={cx("truncate text-[13.5px] font-medium leading-5", off ? "text-muted" : "text-fg")}>{model.label}</span>
+            {model.service_tier && <Chip>{model.service_tier === "priority" ? "Fast" : model.service_tier}</Chip>}
+            {model.supports_lora && <Chip>LoRA</Chip>}
+            {off && <Chip>已停用</Chip>}
+            {showDevice && targetConn && <DeviceBadge name={targetConn.name} platform={targetConn.platform} className="ml-0.5 max-w-[160px]" />}
           </span>
-          <span className="row-meta"><span className="font-mono">{model.model || "未设置默认模型"}</span>{model.base_url && <> · {host(model.base_url)}</>}</span>
+          <span className="mt-0.5 block truncate text-2xs leading-4 text-muted">
+            <span className="font-mono tabular-nums">{model.model || "未设置默认模型"}</span>{model.base_url && <span className="text-faint"> · {host(model.base_url)}</span>}
+          </span>
         </span>
-        <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users ? `${users} 位员工在用` : "未被使用"}</span>
-        <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
       </a>
-      <button type="button" className="btn-ghost" disabled={readOnly || testing} onClick={async () => {
+      <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users ? `${users} 位员工` : "未使用"}</span>
+      <button type="button" className="btn-ghost relative z-10 h-7 px-2 text-2xs" disabled={readOnly || testing} onClick={async () => {
         setTesting(true);
         try { setResult(await client.testModel(model.id)); }
         catch (e) { setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
         finally { setTesting(false); }
       }}>{testing && <Spinner />}测试<span className="sr-only"> {model.label}</span></button>
+      <ChevronRight className="-ml-1 h-4 w-4 shrink-0 text-faint" aria-hidden />
     </div>
-    {result && <div className="pl-8"><ModelFeedback result={result} /></div>}
+    {result && <div className="-mt-1 px-4 pb-2.5 pl-9"><ModelFeedback result={result} /></div>}
   </li>;
 }
 
@@ -407,7 +475,8 @@ function ModelEditor({ model, kind, targets, onSave, onDelete }: {
   const local = draft.kind === "local";
   return <EditorShell
     back={href("models", undefined, device)}
-    backLabel="返回模型服务"
+    backText="对话模型"
+    backLabel="返回对话模型"
     title={info?.label || `添加${KIND_LABEL[draft.kind]}模型`}
     form="model-form"
     busy={busy}
@@ -415,61 +484,55 @@ function ModelEditor({ model, kind, targets, onSave, onDelete }: {
     readOnly={effectiveReadOnly}
     badge={info && multiServer && conn ? <DeviceBadge name={conn.name} platform={conn.platform} /> : undefined}
   >
-    <form id="model-form" className="page-content settings-form" onSubmit={save}>
-      {!info && targets.length > 1 && (
-        <section>
-          <ServerTargetField targets={targets} value={effectiveDevice} onChange={setTargetKey} disabled={busy} />
-        </section>
-      )}
-      <section>
-        <div className="flex items-center justify-between gap-3"><h2>运行方式</h2><label className="flex items-center gap-2 text-muted">
-          启用<Switch disabled={effectiveReadOnly} checked={enabled} onChange={setEnabled} label="启用模型服务" />
-        </label></div>
-        <KindPicker value={draft.kind} onChange={(k) => set("kind", k)} hints={ADD_HINT.chat} />
-      </section>
-      <section>
-        <h2>连接</h2>
-        <Field label="名称" required><input className="input" name="label" required autoComplete="off" value={draft.label}
-          placeholder={local ? "例如：本地 Qwen3-8B" : "例如：DeepSeek"} onChange={(e) => set("label", e.target.value)} /></Field>
-        <Field label="服务地址" required={enabled}><input className="input font-mono" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false}
-          placeholder={local ? "http://127.0.0.1:8000/v1" : "https://api.deepseek.com/v1"} value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
-        <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false}
-          placeholder={local ? "Qwen/Qwen3-8B" : "deepseek-chat"} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
-        <Field label="服务档位"><Select name="service_tier" value={draft.service_tier ?? ""} onChange={(v) => set("service_tier", v || null)}
-          options={[
-            { value: "", label: "默认" },
-            { value: "priority", label: "Fast（priority）" },
-            { value: "flex", label: "Flex" },
-            ...(draft.service_tier && !["priority", "flex"].includes(draft.service_tier) ? [{ value: draft.service_tier, label: draft.service_tier }] : []),
-          ]} /></Field>
-        <KeyField optional={local} source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
-      </section>
-      <section>
-        <div className="flex items-center justify-between gap-2"><h2>LoRA</h2><label className="flex items-center gap-2 text-muted">支持 LoRA<Switch label="支持 LoRA" checked={draft.supports_lora} onChange={(v) => set("supports_lora", v)} /></label></div>
-        {draft.supports_lora && <>
+    <form id="model-form" className="flex flex-col gap-6" onSubmit={save}>
+      <SettingsSection title="运行方式">
+        {!info && targets.length > 1 && (
+          <div className="px-4 py-3.5">
+            <ServerTargetField targets={targets} value={effectiveDevice} onChange={setTargetKey} disabled={busy} />
+          </div>
+        )}
+        <SettingsRow title="运行位置" description={ADD_HINT.chat[draft.kind]} control={<KindPicker value={draft.kind} onChange={(k) => set("kind", k)} />} />
+        <SettingsRow title="启用" control={<Switch disabled={effectiveReadOnly} checked={enabled} onChange={setEnabled} label="启用模型服务" />} />
+      </SettingsSection>
+
+      <SettingsSection title="连接配置">
+        <div className="grid gap-4 p-4 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Field label="名称" required><input className="input" name="label" required autoComplete="off" value={draft.label}
+              placeholder={local ? "例如：本地 Qwen3-8B" : "例如：DeepSeek"} onChange={(e) => set("label", e.target.value)} /></Field>
+          </div>
+          <div className="sm:col-span-2">
+            <Field label="服务地址" required={enabled}><input className="input font-mono" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false}
+              placeholder={local ? "http://127.0.0.1:8000/v1" : "https://api.deepseek.com/v1"} value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
+          </div>
+          <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false}
+            placeholder={local ? "Qwen/Qwen3-8B" : "deepseek-chat"} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
+          <Field label="服务档位"><Select name="service_tier" value={draft.service_tier ?? ""} onChange={(v) => set("service_tier", v || null)}
+            options={[
+              { value: "", label: "默认" },
+              { value: "priority", label: "Fast（priority）" },
+              { value: "flex", label: "Flex" },
+              ...(draft.service_tier && !["priority", "flex"].includes(draft.service_tier) ? [{ value: draft.service_tier, label: draft.service_tier }] : []),
+            ]} /></Field>
+          <KeyField optional={local} source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title="LoRA 适配器">
+        <SettingsRow title="支持 LoRA" control={<Switch label="支持 LoRA" checked={draft.supports_lora} onChange={(v) => set("supports_lora", v)} />} />
+        {draft.supports_lora && <div className="flex flex-col gap-3 px-4 py-3.5">
           {draft.loras.map((lora, i) => <div className="grid grid-cols-[1fr_1fr_auto] items-end gap-2" key={i}>
             <Field label="名称" required><input className="input font-mono" name={`lora-name-${i}`} required value={lora.name} onChange={(e) => changeLora(i, { name: e.target.value })} /></Field>
             <Field label="显示名称"><input className="input" name={`lora-label-${i}`} value={lora.label} onChange={(e) => changeLora(i, { label: e.target.value })} /></Field>
-            <button type="button" className="icon-btn" aria-label={`移除 LoRA ${i + 1}`} onClick={() => set("loras", draft.loras.filter((_, index) => index !== i))}><X className="h-4 w-4" /></button>
+            <button type="button" className="icon-btn h-9 w-9" aria-label={`移除 LoRA ${i + 1}`} onClick={() => set("loras", draft.loras.filter((_, index) => index !== i))}><X className="h-4 w-4" /></button>
           </div>)}
-          <button type="button" className="btn-outline self-start" onClick={() => set("loras", [...draft.loras, { name: "", label: "" }])}><Plus className="h-4 w-4" />添加 LoRA</button>
-        </>}
-      </section>
+          <button type="button" className="btn-outline h-7 self-start" onClick={() => set("loras", [...draft.loras, { name: "", label: "" }])}><Plus className="h-3.5 w-3.5" />添加 LoRA</button>
+        </div>}
+      </SettingsSection>
+
       {info && !info.virtual && <DangerZone title="删除服务" busy={busy} onConfirm={remove} name={info.label} detail="删除后，此服务的连接配置和密钥将移除。" />}
     </form>
   </EditorShell>;
-}
-
-function KeyField({ source, value, onChange, clear, onClear, optional }: {
-  source?: "secrets" | "env" | "none"; value: string; onChange: (v: string) => void; clear: boolean; onClear: (v: boolean) => void; optional?: boolean;
-}) {
-  return <>
-    <Field label={`API Key${optional ? "（可选）" : ""} · ${SOURCE[source ?? "none"]}`}>
-      <input className="input" type="password" name="api_key" autoComplete="new-password" disabled={clear} value={value}
-        placeholder={source && source !== "none" ? "留空则保持不变" : undefined} onChange={(e) => onChange(e.target.value)} />
-    </Field>
-    {source === "secrets" && <label className="check-row"><input type="checkbox" checked={clear} onChange={(e) => { onClear(e.target.checked); if (e.target.checked) onChange(""); }} />保存时清除已写入的密钥</label>}
-  </>;
 }
 
 // ---------------------------------------------------------------- 学习模型
@@ -482,12 +545,10 @@ function ProposalModel() {
   const scopedConns = useScopedOnlineConns();
   const targets = scopedConns.length ? scopedConns : conn ? [conn] : [];
   const isMulti = targets.length > 1;
-  return <ModelsPage tab="proposals" readOnly={isMulti ? !targets.some((c) => c.canOperate) : undefined}>
-    <div className={cx("flex flex-col", isMulti && "gap-6")}>
-      {targets.map((c) => (
-        <ProposalServerCard key={`${c.key}:${c.generation}`} conn={c} showDevice={isMulti} />
-      ))}
-    </div>
+  return <ModelsPage tab="proposals">
+    {targets.map((c) => (
+      <ProposalServerCard key={`${c.key}:${c.generation}`} conn={c} showDevice={isMulti} />
+    ))}
   </ModelsPage>;
 }
 
@@ -547,55 +608,68 @@ function ProposalServerCard({ conn, showDevice }: { conn: DeviceConn; showDevice
     finally { setTesting(false); }
   };
   const listId = `proposal-models-${conn.key}`;
+  const modelInputId = `${listId}-input`;
+  const tempInputId = `${listId}-temperature`;
 
-  return <div className={cx(showDevice && "rounded-xl border border-line bg-panel p-4")}>
-    {showDevice && (
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-line pb-2.5">
-        <DeviceBadge name={conn.name} platform={conn.platform} />
+  return <form onSubmit={save} aria-label={showDevice ? `学习模型（${conn.name}）` : "学习模型"}>
+    <SettingsSection
+      title="默认学习与回放模型"
+      titleAction={(showDevice || readOnly) && <span className="flex min-w-0 items-center gap-2">
+        {showDevice && <DeviceBadge name={conn.name} platform={conn.platform} className="max-w-[200px]" />}
         {readOnly && <ReadOnlyBadge />}
-      </div>
-    )}
-    <LoadState error={loadError} retry={load} loading={!saved || !models}>
-      <form className="settings-form" onSubmit={save} aria-label={showDevice ? `学习模型（${conn.name}）` : "学习模型"}>
-        <section>
-          <p className="text-[13px] text-muted">学习和回放时使用，复用已启用的对话模型服务。</p>
-          <div className="grid gap-4 sm:grid-cols-[1fr_1fr_120px]">
-            <Field label="模型服务">
-              <Select
-                name="provider"
-                value={draft.provider}
-                onChange={(v) => { set("provider", v); set("model", ""); }}
-                options={kindSelectOptions(
-                  models,
-                  draft.provider || null,
-                  `系统默认${defaultService ? `（${defaultService.label}）` : saved && !saved.provider && saved.effective.provider ? `（${saved.effective.provider}）` : ""}`,
-                )}
-              />
-            </Field>
-            <Field label="模型名">
-              <input className="input font-mono" name="model" list={listId} autoComplete="off" spellCheck={false} value={draft.model}
-                placeholder={service?.model || "服务默认模型"} onChange={(e) => set("model", e.target.value)} />
-              <datalist id={listId}>{service?.model && <option value={service.model} />}</datalist>
-            </Field>
-            <div id="setting-proposal-temperature" tabIndex={-1} className="scroll-mt-6 outline-none">
-              <Field label="采样温度">
-                <input className="input tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
-                  placeholder="0.2" aria-invalid={tempInvalid || undefined} onChange={(e) => set("temperature", e.target.value)} />
-              </Field>
-            </div>
-          </div>
-          {tempInvalid && <p role="alert" className="text-2xs text-danger">采样温度需在 0–2 之间</p>}
-          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，无法学习和回放。先在「对话模型」中启用一个服务。</p>}
-          {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
-          <div className="flex flex-wrap items-center gap-3">
-            <button type="submit" className="btn-primary" disabled={readOnly || busy || !dirty || tempInvalid}>{busy && <Spinner />}保存</button>
-            <button type="button" className="btn-outline" disabled={readOnly || !service || testing} onClick={test}>{testing && <Spinner />}测试连接</button>
-            <ModelFeedback result={result} />
-          </div>
-        </section>
-      </form>
-    </LoadState>
-  </div>;
+      </span>}
+    >
+      {loadError ? (
+        <p role="alert" className="flex flex-wrap items-center gap-3 px-4 py-3 text-[13px] text-danger">
+          <span className="min-w-0 flex-1">{loadError}</span><button type="button" className="btn-outline h-7" onClick={load}>重试</button>
+        </p>
+      ) : !saved || !models ? (
+        <div className="flex justify-center py-10 text-muted"><Spinner /></div>
+      ) : <>
+        <SettingsRow
+          title="模型服务"
+          control={<div className="w-[240px] max-w-full">
+            <Select
+              name="provider"
+              value={draft.provider}
+              onChange={(v) => { set("provider", v); set("model", ""); }}
+              options={kindSelectOptions(
+                models,
+                draft.provider || null,
+                `系统默认${defaultService ? `（${defaultService.label}）` : saved && !saved.provider && saved.effective.provider ? `（${saved.effective.provider}）` : ""}`,
+              )}
+            />
+          </div>}
+        />
+        <SettingsRow
+          title={<label htmlFor={modelInputId}>指定模型</label>}
+          control={<>
+            <input id={modelInputId} className="input w-[240px] max-w-full font-mono" name="model" list={listId} autoComplete="off" spellCheck={false} value={draft.model}
+              placeholder={service?.model || "服务默认模型"} onChange={(e) => set("model", e.target.value)} />
+            <datalist id={listId}>{service?.model && <option value={service.model} />}</datalist>
+          </>}
+        />
+        <SettingsRow
+          id="setting-proposal-temperature"
+          title={<label htmlFor={tempInputId}>采样温度</label>}
+          description="0–2"
+          control={<input id={tempInputId} className="input w-20 text-right tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
+            placeholder="0.2" aria-invalid={tempInvalid || undefined} onChange={(e) => set("temperature", e.target.value)} />}
+        >
+          {tempInvalid && <p role="alert" className="mt-2 text-2xs text-danger">采样温度需在 0–2 之间</p>}
+        </SettingsRow>
+        {saved && !saved.effective.usable && <p role="alert" className="bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
+          没有可用的对话模型，无法学习和回放。先在「<a className="underline underline-offset-2" href={href("models", undefined, conn.key)}>对话模型</a>」中启用一个服务。
+        </p>}
+        {error && <p role="alert" className="px-4 py-2.5 text-[13px] text-danger">{error}</p>}
+        <div className="flex flex-wrap items-center gap-3 rounded-b-[11px] bg-sunken/40 px-4 py-2.5">
+          <button type="button" className="btn-outline h-7" disabled={readOnly || !service || testing} onClick={test}>{testing && <Spinner />}测试连接</button>
+          <span className="min-w-0 flex-1"><ModelFeedback result={result} /></span>
+          <button type="submit" className="btn-primary h-7 px-3" disabled={readOnly || busy || !dirty || tempInvalid}>{busy && <Spinner />}保存</button>
+        </div>
+      </>}
+    </SettingsSection>
+  </form>;
 }
 
 // ---------------------------------------------------------------- 向量模型
@@ -695,65 +769,50 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
   const pendingSources = isMulti ? sources.filter((s) => s.loading) : [];
   const singleError = !isMulti ? (singleSource?.error ?? "") : "";
   const active = !isMulti ? singleSource?.data?.items.find((e) => e.active) : undefined;
+  const pendingNames = pendingSources.map((s) => s.conn.name);
+  const hasItems = !routeId && !!scopedItems?.length;
+  const showingEmpty = !routeId && !!scopedItems && !scopedItems.length && !pendingSources.length && !singleError;
 
-  return <ModelsPage tab="embeddings" readOnly={readOnly} targetDevice={defaultTarget}>
-    {failedSources.length > 0 && (
-      <div className="mb-4 flex flex-col gap-2">
-        {failedSources.map((s) => (
-          <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-2 text-2xs text-danger">
-            <span>{s.conn.name}：{s.error}</span>
-            <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void reloadSources(s.conn)}>重试</button>
-          </p>
-        ))}
-      </div>
-    )}
+  const summary = hasItems ? <>
+    <span className="min-w-0 truncate">
+      {isMulti
+        ? "各设备分别使用自己的默认向量模型"
+        : active
+          ? <>员工默认使用 <span className="font-medium text-fg">{active.label}</span></>
+          : "尚未选择默认向量模型"}
+    </span>
+    {pendingNames.length > 0 && <Syncing names={pendingNames} />}
+  </> : undefined;
+
+  return <ModelsPage tab="embeddings" readOnly={readOnly} targetDevice={defaultTarget} summary={summary} showAdd={!showingEmpty}>
+    <SourceErrors failures={failedSources} onRetry={(c) => void reloadSources(c)} />
     <LoadState error={singleError} retry={load} loading={routeId ? !!detailSource?.loading : !scopedItems}>
       {routeId ? <Empty title="未找到向量模型"><a className="btn-outline" href={href("embeddings", undefined, device)}>返回向量模型</a></Empty>
         : !scopedItems?.length ? (
           pendingSources.length > 0 ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-muted" role="status">
-              <Spinner className="h-4 w-4" />
-              <span>正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…</span>
-            </div>
+            <div className="flex justify-center py-12"><Syncing names={pendingNames} /></div>
           ) : (
             <EmptyKinds page="embeddings" title="还没有向量模型" readOnly={readOnly} targetDevice={defaultTarget} />
           )
         )
-        : <>
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
-            <p>
-              {isMulti
-                ? "每台服务端各自维护一个默认向量模型。"
-                : active
-                  ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。</>
-                  : "选择一个默认向量模型。"}
-            </p>
-            {pendingSources.length > 0 && (
-              <span className="inline-flex items-center gap-1.5 text-2xs text-muted" role="status">
-                <Spinner className="h-3 w-3" />
-                正在同步 {pendingSources.map((s) => s.conn.name).join("、")}…
-              </span>
-            )}
-          </div>
-          <div role="radiogroup" aria-label="默认向量模型">
-            {(["local", "remote"] as const).map((k) => {
-              const list = scopedItems.filter((entry) => entry.item.kind === k);
-              return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
-                <div className="choice-list">{list.map((entry) => (
-                  <EmbeddingRow
-                    key={`${entry.deviceKey}:${entry.item.id}`}
-                    item={entry.item}
-                    users={entry.users}
-                    targetConn={entry.conn}
-                    showDevice={isMulti}
-                    switching={switching === `${entry.deviceKey}:${entry.item.id}`}
-                    onActivate={() => activate(entry)}
-                  />
-                ))}</div>
-              </KindGroup>;
-            })}
-          </div>
-        </>}
+        : <div role="radiogroup" aria-label="默认向量模型" className="flex flex-col gap-6">
+          {(["local", "remote"] as const).map((k) => {
+            const list = scopedItems.filter((entry) => entry.item.kind === k);
+            return list.length > 0 && <KindSection key={k} kind={k} count={list.length}>
+              {list.map((entry) => (
+                <EmbeddingRow
+                  key={`${entry.deviceKey}:${entry.item.id}`}
+                  item={entry.item}
+                  users={entry.users}
+                  targetConn={entry.conn}
+                  showDevice={isMulti}
+                  switching={switching === `${entry.deviceKey}:${entry.item.id}`}
+                  onActivate={() => activate(entry)}
+                />
+              ))}
+            </KindSection>;
+          })}
+        </div>}
     </LoadState>
   </ModelsPage>;
 }
@@ -769,37 +828,41 @@ function EmbeddingRow({ item, users, targetConn, showDevice, switching, onActiva
   const [testing, setTesting] = useState(false);
   const [tone, label] = embeddingTone(item);
   const selectable = item.enabled;
-  return <div className={cx("flex flex-col gap-1 choice-row", item.active && "choice-active")}>
-    <div className="flex items-center gap-3">
+  return <li className={cx("transition-colors duration-100", item.active ? "bg-primary-soft/35" : "hover:bg-hover/50")}>
+    <div className="flex items-center gap-3 px-4 py-2.5">
       <button type="button" role="radio" aria-checked={item.active} disabled={readOnly || !selectable || switching} onClick={onActivate}
-        className="flex min-w-0 flex-1 items-center gap-3 rounded-md py-1 text-left disabled:cursor-not-allowed"
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-not-allowed"
         title={selectable ? undefined : "已停用，启用后才能设为默认"}>
-        <span className={cx("choice-radio", item.active && "choice-radio-on")} aria-hidden>{switching && <Spinner className="h-3 w-3" />}</span>
+        {switching
+          ? <span className="flex h-4 w-4 shrink-0 items-center justify-center text-primary" aria-hidden><Spinner className="h-3.5 w-3.5" /></span>
+          : <span className={cx("choice-radio", item.active && "choice-radio-on", !selectable && "opacity-50")} aria-hidden />}
         <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-medium">{item.label}</span>
-            {showDevice && targetConn && <DeviceBadge name={targetConn.name} platform={targetConn.platform} className="max-w-[160px]" />}
-            {item.active && <span className="quiet-badge bg-primary-soft text-primary">默认</span>}
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className={cx("truncate text-[13.5px] font-medium leading-5", selectable ? "text-fg" : "text-muted")}>{item.label}</span>
+            {item.active && <Chip tone="primary">默认</Chip>}
+            {showDevice && targetConn && <DeviceBadge name={targetConn.name} platform={targetConn.platform} className="ml-0.5 max-w-[160px]" />}
           </span>
-          <span className="row-meta">
-            <span className="font-mono">{item.model || "未设置模型"}</span>
-            {item.dimensions && <> · {item.dimensions} 维</>}
-            {item.kind === "remote" && item.base_url && <> · {host(item.base_url)}</>}
+          <span className="mt-0.5 block truncate text-2xs leading-4 text-muted">
+            <span className="font-mono tabular-nums">{item.model || "未设置模型"}</span>
+            {item.dimensions && <span className="tabular-nums"> · {item.dimensions} 维</span>}
+            {item.kind === "remote" && item.base_url && <span className="text-faint"> · {host(item.base_url)}</span>}
           </span>
         </span>
       </button>
-      {tone !== "ok" && <span className="hidden items-center gap-1.5 text-2xs text-muted sm:flex"><StatusDot tone={tone} label={label} />{label}</span>}
-      {users > 0 && <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users} 位员工在用</span>}
-      <button type="button" className="btn-ghost" disabled={readOnly || testing} onClick={async () => {
+      {tone !== "ok" && <span className={cx("hidden shrink-0 items-center gap-1.5 text-2xs sm:flex", tone === "warn" ? "text-warn" : "text-muted")}>
+        <StatusDot tone={tone} label={label} />{label}
+      </span>}
+      {users > 0 && <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users} 位员工</span>}
+      <button type="button" className="btn-ghost h-7 px-2 text-2xs" disabled={readOnly || testing} onClick={async () => {
         setTesting(true);
         try { setResult(await client.testEmbedding(item.id)); }
         catch (e) { setResult({ ok: false, latency_ms: 0, model: "", backend: "", dimensions: null, error: errText(e) }); }
         finally { setTesting(false); }
       }}>{testing && <Spinner />}测试<span className="sr-only"> {item.label}</span></button>
-      <a href={href("embeddings", item.id, device)} className="icon-btn" aria-label={`编辑 ${item.label}`}><ChevronRight className="h-4 w-4" /></a>
+      <a href={href("embeddings", item.id, device)} className="icon-btn -mr-1.5 h-7 w-7" aria-label={`编辑 ${item.label}`}><ChevronRight className="h-4 w-4" /></a>
     </div>
-    {result && <p role="status" className={cx("pl-8 text-2xs", result.ok ? "text-ok" : "text-danger")}>{testText(result)}</p>}
-  </div>;
+    {result && <p role="status" className={cx("-mt-1 px-4 pb-2.5 pl-11 text-2xs", result.ok ? "text-ok" : "text-danger")}>{testText(result)}</p>}
+  </li>;
 }
 
 function EmbeddingEditor({ item, preset, targets, onSave, onDelete }: {
@@ -883,6 +946,7 @@ function EmbeddingEditor({ item, preset, targets, onSave, onDelete }: {
 
   return <EditorShell
     back={href("embeddings", undefined, device)}
+    backText="向量模型"
     backLabel="返回向量模型"
     title={info?.label || `添加${KIND_LABEL[draft.kind]}向量模型`}
     form="embedding-form"
@@ -891,66 +955,56 @@ function EmbeddingEditor({ item, preset, targets, onSave, onDelete }: {
     readOnly={effectiveReadOnly}
     badge={info && multiServer && conn ? <DeviceBadge name={conn.name} platform={conn.platform} /> : undefined}
   >
-    <form id="embedding-form" className="page-content settings-form" onSubmit={save}>
-      {!info && targets.length > 1 && (
-        <section>
-          <ServerTargetField targets={targets} value={effectiveDevice} onChange={setTargetKey} disabled={busy} />
-        </section>
-      )}
-      <section>
-        <div className="flex items-center justify-between gap-3">
-          <h2>运行方式</h2>
-          <label className="flex items-center gap-2 text-muted">启用<Switch disabled={effectiveReadOnly} checked={draft.enabled} onChange={(v) => set("enabled", v)} label="启用向量模型" /></label>
-        </div>
-        <KindPicker value={draft.kind} onChange={switchKind} hints={ADD_HINT.embeddings} />
-        {info && !info.available && info.usable && <p className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">
+    <form id="embedding-form" className="flex flex-col gap-6" onSubmit={save}>
+      <SettingsSection title="运行方式">
+        {!info && targets.length > 1 && (
+          <div className="px-4 py-3.5">
+            <ServerTargetField targets={targets} value={effectiveDevice} onChange={setTargetKey} disabled={busy} />
+          </div>
+        )}
+        <SettingsRow title="运行位置" description={ADD_HINT.embeddings[draft.kind]} control={<KindPicker value={draft.kind} onChange={switchKind} />} />
+        <SettingsRow title="启用" control={<Switch disabled={effectiveReadOnly} checked={draft.enabled} onChange={(v) => set("enabled", v)} label="启用向量模型" />} />
+        {info && !info.available && info.usable && <p className="bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
           本机未安装 {info.backend} 依赖，安装后才能使用：<code className="font-mono">pip install {info.backend}</code>
         </p>}
-      </section>
-      <section>
-        <h2>模型</h2>
-        <Field label="名称"><input className="input" name="label" autoComplete="off" value={draft.label} placeholder={draft.model || (local ? "例如：本地 bge-small-zh" : "例如：SiliconFlow bge-m3")} onChange={(e) => set("label", e.target.value)} /></Field>
-        {!local && <Field label="服务地址" required={draft.enabled}><input className="input font-mono" name="base_url" type="url" required={draft.enabled} autoComplete="off" spellCheck={false} placeholder="https://api.siliconflow.cn/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>}
-        <div className={cx("grid gap-4", !local && "sm:grid-cols-[1fr_160px]")}>
-          <Field label="模型" required={draft.enabled}>
-            <input className="input font-mono" name="model" list="embedding-models" required={draft.enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} />
-            <datalist id="embedding-models">{(local ? LOCAL_MODELS : REMOTE_MODELS).map((m) => <option key={m} value={m} />)}</datalist>
-          </Field>
+      </SettingsSection>
+
+      <SettingsSection title="连接配置">
+        <div className="grid gap-4 p-4 sm:grid-cols-2">
+          <div className="sm:col-span-2">
+            <Field label="名称"><input className="input" name="label" autoComplete="off" value={draft.label} placeholder={draft.model || (local ? "例如：本地 bge-small-zh" : "例如：SiliconFlow bge-m3")} onChange={(e) => set("label", e.target.value)} /></Field>
+          </div>
+          {!local && <div className="sm:col-span-2">
+            <Field label="服务地址" required={draft.enabled}><input className="input font-mono" name="base_url" type="url" required={draft.enabled} autoComplete="off" spellCheck={false} placeholder="https://api.siliconflow.cn/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
+          </div>}
+          <div className={cx(local && "sm:col-span-2")}>
+            <Field label="模型" required={draft.enabled}>
+              <input className="input font-mono" name="model" list="embedding-models" required={draft.enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} />
+              <datalist id="embedding-models">{(local ? LOCAL_MODELS : REMOTE_MODELS).map((m) => <option key={m} value={m} />)}</datalist>
+            </Field>
+          </div>
           {!local && <Field label="输出维度">
             <input className="input tabular-nums" name="dimensions" type="number" min={1} step={1} inputMode="numeric" placeholder="模型默认" value={draft.dimensions ?? ""}
               onChange={(e) => set("dimensions", e.target.value === "" ? null : Math.max(1, Math.trunc(e.target.valueAsNumber)) || null)} />
           </Field>}
+          {!builtin && <p className="text-2xs text-faint sm:col-span-2">后端：<span className="font-mono">{draft.backend}</span></p>}
+          {!local && <KeyField source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />}
         </div>
-        {!builtin && <p className="text-2xs text-faint">后端：<span className="font-mono">{draft.backend}</span></p>}
-        {!local && <KeyField source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />}
-      </section>
-      {info && <section>
-        <h2>测试</h2>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input className="input flex-1" aria-label="测试文本" value={sample} placeholder="测试连通性 ping" onChange={(e) => setSample(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void test(); } }} />
-          <button type="button" className="btn-outline h-9" disabled={readOnly || testing} onClick={test}>{testing && <Spinner />}测试已保存的配置</button>
+      </SettingsSection>
+
+      {info && <SettingsSection title="连通性测试">
+        <div className="flex flex-col gap-2.5 p-4">
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input className="input flex-1" aria-label="测试文本" value={sample} placeholder="测试连通性 ping" onChange={(e) => setSample(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void test(); } }} />
+            <button type="button" className="btn-outline h-9" disabled={readOnly || testing} onClick={test}>{testing && <Spinner />}测试已保存的配置</button>
+          </div>
+          {result && <p role="status" className={cx("text-[13px]", result.ok ? "text-ok" : "text-danger")}>{testText(result)}{result.ok && <span className="text-muted"> · <span className="font-mono">{result.model}</span></span>}</p>}
         </div>
-        {result && <p role="status" className={cx("text-[13px]", result.ok ? "text-ok" : "text-danger")}>{testText(result)}{result.ok && <span className="text-muted"> · <span className="font-mono">{result.model}</span></span>}</p>}
-      </section>}
+      </SettingsSection>}
+
       {info && !info.virtual && <DangerZone title="删除模型" busy={busy} onConfirm={remove} name={info.label}
         detail={info.active ? "这是正在使用的向量模型，删除后会自动换用其他可用模型。" : "删除后，此模型的配置和密钥将移除。"} />}
     </form>
   </EditorShell>;
-}
-
-function KindPicker({ value, onChange, hints }: { value: ModelKind; onChange: (k: ModelKind) => void; hints: Record<ModelKind, string> }) {
-  return <div role="radiogroup" aria-label="运行方式" className="grid gap-2 sm:grid-cols-2">
-    {(["local", "remote"] as const).map((kind) => {
-      const on = kind === value;
-      const Icon = KIND_ICON[kind];
-      return <button key={kind} type="button" role="radio" aria-checked={on} onClick={() => onChange(kind)} className={cx("kind-option", on && "kind-option-on")}>
-        <span className={cx("flex h-8 w-8 shrink-0 items-center justify-center rounded-md", on ? "bg-primary-soft text-primary" : "bg-hover text-muted")}><Icon className="h-4 w-4" /></span>
-        <span className="min-w-0">
-          <span className="block font-medium">{KIND_LABEL[kind]}{kind === "local" ? "运行" : "服务"}</span>
-          <span className="block text-2xs text-muted">{hints[kind]}</span>
-        </span>
-      </button>;
-    })}
-  </div>;
 }

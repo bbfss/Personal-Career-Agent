@@ -830,21 +830,23 @@ describe("wechat home_bridge", () => {
 
     try {
       await render(acc.id);
-      expect(detailDialog().textContent).toContain("本机微信连接（防风控模式）");
-      expect(detailDialog().textContent).toContain("AI 接待与防误回设置");
-      expect(detailDialog().textContent).toContain("防风控发送节奏");
+      expect(detailDialog().textContent).toContain("基本设置");
       expect(detailDialog().textContent).toContain("Mac-mini");
       expect(detailDialog().textContent).toContain("微信已登录（黄十七）");
-      expect(detailDialog().textContent).toContain("近 1 分 2/8");
-      expect(detailDialog().textContent).toContain("近 1 时 15/60");
+      expect(detailDialog().textContent).toContain("已发 2/8 分 · 15/60 时");
+      // Non-essential pacing & mode controls are collapsed inside 高级设置 by default
+      const adv = detailDialog().querySelector<HTMLDetailsElement>("details.channel-advanced")!;
+      expect(adv).not.toBeNull();
+      expect(adv.open).toBe(false);
+      expect(adv.textContent).toContain("防风控发送节奏");
       // Raw internal backend jargon must not clutter status card
       expect(detailDialog().textContent).not.toContain("macos-ax");
       // MimicWX-only fields and raw bridge_token must stay hidden
       expect(detailDialog().querySelector('[name="base_url"]')).toBeNull();
       expect(detailDialog().querySelector('[name="api_token"]')).toBeNull();
       expect(detailDialog().querySelector('[name="bridge_token"]')).toBeNull();
-      // connection_mode remains accessible so user can control which bridge to use
-      expect(detailDialog().querySelector('[name="connection_mode"]')).not.toBeNull();
+      // connection_mode remains accessible inside 高级设置 so user can switch bridge if needed
+      expect(adv.querySelector('[name="connection_mode"]')).not.toBeNull();
 
       // Open connected modal: shows next-steps checklist & test-send button cleanly
       const cfgBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
@@ -1055,7 +1057,7 @@ describe("wechat home_bridge", () => {
 
       // Close modal: detail page shows tray hosted badge + stop button; unbind stops local bridge first
       await click(dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
-      expect(detailDialog().textContent).toContain("由当前桌面端托盘常驻运行");
+      expect(detailDialog().textContent).toContain("托盘常驻");
       const unbindBtn = [...detailDialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
       await click(unbindBtn);
       expect(stopDesktopWeChatBridge).toHaveBeenCalledWith("wx-home-1");

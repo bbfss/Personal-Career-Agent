@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Table2, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, Table2, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
 import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { useChannels, useMultiChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceIcon, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
@@ -2223,15 +2223,6 @@ function detectBridgeNetworkHint(rawUrl: string): { tone: "info" | "warn"; text:
   return null;
 }
 
-function friendlyPlatformName(raw?: string): string {
-  const s = (raw ?? "").toLowerCase();
-  if (!s) return "";
-  if (s.includes("darwin") || s.includes("mac")) return "Mac";
-  if (s.includes("win")) return "Windows";
-  if (s.includes("linux")) return "Linux";
-  return "";
-}
-
 const DESKTOP_RELEASE_URL = "https://github.com/bbfss/Personal-Career-Agent/releases/latest";
 
 function useDesktopWeChatBridge() {
@@ -2874,9 +2865,9 @@ function ChannelAccountDetail({
     : account.config_schema.filter((f) => !hidden.includes(f.name));
   const primaryFieldNames = new Set(
     wechat && effectiveMode === "home_bridge"
-      ? ["connection_mode", "default_reply_mode", "allow_groups"]
+      ? ["default_reply_mode", "allow_groups"]
       : wechat
-        ? ["connection_mode", "default_reply_mode"]
+        ? ["default_reply_mode"]
         : [],
   );
   const pacingFieldNames = new Set(wechat && effectiveMode === "home_bridge"
@@ -2885,6 +2876,19 @@ function ChannelAccountDetail({
   const requiredFields = schema.filter((f) => f.required || primaryFieldNames.has(f.name));
   const pacingFields = schema.filter((f) => pacingFieldNames.has(f.name));
   const optionalFields = schema.filter((f) => !f.required && !primaryFieldNames.has(f.name) && !pacingFieldNames.has(f.name));
+  const bridgeStatus = account.bridge_status;
+  const maxPerMin = bridgeStatus?.max_msgs_per_minute ?? Number(fields.max_msgs_per_minute ?? account.config.max_msgs_per_minute ?? 8);
+  const maxPerHour = bridgeStatus?.max_msgs_per_hour ?? Number(fields.max_msgs_per_hour ?? account.config.max_msgs_per_hour ?? 60);
+  const hasAdvancedSection = pacingFields.length > 0 || optionalFields.length > 0 || (wechatHomeBridge && !readOnly && account.enabled);
+  const detailAdvancedSummary = wechatHomeBridge
+    ? [
+        bridgeStatus?.connected
+          ? `已发 ${bridgeStatus.msgs_last_minute}/${maxPerMin} 分 · ${bridgeStatus.msgs_last_hour}/${maxPerHour} 时`
+          : `默认节奏 ${maxPerMin} 条/分 · ${maxPerHour} 条/时`,
+        bridgeStatus?.quiet_hours ? `免打扰 ${bridgeStatus.quiet_hours}` : null,
+        "接入方式与维护",
+      ].filter(Boolean).join(" · ")
+    : advancedSummary(optionalFields, { ...account.config, ...fields });
   const savedProfile = String(account.config.cli_profile ?? "");
   const currentProfile = String(fields.cli_profile ?? savedProfile);
   const customCliBin = Boolean(String(fields.cli_bin ?? account.config.cli_bin ?? "").trim());
@@ -2903,7 +2907,6 @@ function ChannelAccountDetail({
     ? `${client.base() || location.origin}${account.webhook_path}`
     : "";
   const summary = accessSummary(account);
-  const bridgeStatus = account.bridge_status;
   const desktopBridge = useDesktopWeChatBridge();
   const desktopPerm = useDesktopPermissionGuide();
   const desktopEntry = desktopBridge.state?.bridges.find((b) => b.accountId === account.id);
@@ -3129,50 +3132,67 @@ function ChannelAccountDetail({
                 {account.error && <div className="channel-alert" role="alert">{account.error}</div>}
 
           {wechatHomeBridge && (
-            <div className="rounded-lg border border-line bg-sunken p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-ok" aria-hidden />
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-fg">
-                      本机微信连接（防风控模式）
+            <div className="rounded-xl border border-line/80 bg-sunken/55 px-3.5 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span
+                    aria-hidden
+                    className={cx(
+                      "h-2 w-2 shrink-0 rounded-full",
+                      bridgeStatus?.connected && bridgeStatus.wechat_status === "logged_in"
+                        ? "bg-ok"
+                        : bridgeStatus?.connected
+                          ? "bg-warn"
+                          : "bg-faint",
+                    )}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-fg">
+                      <span className="truncate">
+                        {bridgeStatus?.connected ? (
+                          <>
+                            {bridgeStatus.host}
+                            {" · "}
+                            {bridgeStatus.wechat_status === "logged_in"
+                              ? `微信已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}`
+                              : bridgeStatus.wechat_status === "waiting_login"
+                                ? "等待在电脑扫码登录微信"
+                                : "未打开桌面微信"}
+                          </>
+                        ) : (
+                          <>
+                            本机微信未连接
+                            {(bridgeStatus?.bound_bridge_host || account.config.bound_bridge_host)
+                              ? ` · 上次 ${bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host)}`
+                              : ""}
+                          </>
+                        )}
+                      </span>
+                      {desktopHostedHere && (
+                        <span className="rounded-full bg-ok-soft px-2 py-px text-[11px] font-medium text-ok">托盘常驻</span>
+                      )}
                     </div>
-                    <p className="mt-0.5 text-2xs text-muted">
-                      由你绑定的常用电脑运行官方微信收发消息；发送频率、模拟真人延迟和夜间免打扰全部在这里统一控制。
-                    </p>
                   </div>
                 </div>
                 {!readOnly && account.enabled && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" className="btn-primary" disabled={actionBusy} onClick={() => runAction("login")}>
-                      {desktopSupported ? <Laptop className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
-                      {desktopHostedHere
-                        ? "管理本机连接"
-                        : desktopSupported
-                          ? (bridgeStatus?.connected ? "切换到这台电脑" : "一键连接这台电脑的微信")
-                          : (bridgeStatus?.connected ? "切换电脑 / 下载连接器" : "下载一键连接器")}
-                    </button>
-                    {desktopHostedHere && (
-                      <button type="button" className="btn-outline" disabled={actionBusy || desktopBridge.busy} onClick={() => void stopDesktopHere()}>
-                        停止本机连接
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {(!bridgeStatus?.connected && !desktopHostedHere) && (
+                      <button type="button" className="btn-primary h-8 px-3 text-xs" disabled={actionBusy} onClick={() => runAction("login")}>
+                        {desktopSupported ? <Laptop className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+                        {desktopSupported ? "一键连接这台电脑的微信" : "下载一键连接器"}
                       </button>
                     )}
                     {bridgeStatus?.connected && bridgeStatus.wechat_status === "logged_in" && (
-                      <button type="button" className="btn-outline" disabled={testingSend || actionBusy} onClick={() => void sendTestMessage()}>
+                      <button type="button" className="btn-outline h-8 px-2.5 text-xs" disabled={testingSend || actionBusy} onClick={() => void sendTestMessage()}>
                         {testingSend ? <Spinner /> : <Send className="h-3.5 w-3.5" />}
                         发测试消息
                       </button>
                     )}
-                    {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
-                      <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("unbind_bridge")}>
-                        <Unlink className="h-3.5 w-3.5" />
-                        解除当前电脑绑定
+                    {desktopHostedHere && (
+                      <button type="button" className="btn-outline h-8 px-2.5 text-xs" disabled={actionBusy || desktopBridge.busy} onClick={() => void stopDesktopHere()}>
+                        停止本机连接
                       </button>
-                    ) : null}
-                    <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("rotate_token")}>
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      重置连接密钥
-                    </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -3195,59 +3215,6 @@ function ChannelAccountDetail({
                   />
                 </div>
               )}
-              <dl className="mt-3 grid gap-2 border-t border-line pt-3 text-2xs sm:grid-cols-3">
-                <div>
-                  <dt className="text-faint">已绑定电脑</dt>
-                  <dd className="mt-0.5 text-fg" title={bridgeStatus?.bound_bridge_id || String(account.config.bound_bridge_id || "")}>
-                    {bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host || "首次连接后自动锁定")}
-                  </dd>
-                  {desktopHostedHere ? (
-                    <dd className="text-[11px] text-ok">由当前桌面端托盘常驻运行</dd>
-                  ) : bridgeStatus?.connected && friendlyPlatformName(bridgeStatus.platform) ? (
-                    <dd className="text-[11px] text-faint">
-                      {friendlyPlatformName(bridgeStatus.platform)} 电脑
-                    </dd>
-                  ) : null}
-                </div>
-                <div>
-                  <dt className="text-faint">电脑与微信状态</dt>
-                  <dd className="mt-0.5 text-fg">
-                    {bridgeStatus?.connected ? (
-                      <>
-                        <span>{bridgeStatus.host}</span>
-                        {" · "}
-                        {bridgeStatus.wechat_status === "logged_in"
-                          ? `微信已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}${bridgeStatus.wechat_version ? ` · v${bridgeStatus.wechat_version}` : ""}`
-                          : bridgeStatus.wechat_status === "waiting_login"
-                            ? `等待在电脑扫码登录微信${bridgeStatus.wechat_version ? `（v${bridgeStatus.wechat_version}）` : ""}`
-                            : "未打开桌面微信"}
-                      </>
-                    ) : "未连接"}
-                  </dd>
-                  <dd className="text-[11px] text-faint">
-                    {desktopHostedHere
-                      ? "关闭主窗口会自动最小化到托盘，微信继续在线"
-                      : bridgeStatus?.connected
-                        ? "运行期间请保持连接器窗口最小化，勿关闭"
-                        : desktopSupported
-                          ? "点击上方按钮一键直连，免装 Python、免开终端"
-                          : "请点击上方按钮下载并运行连接器"}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-faint">发送节奏监控</dt>
-                  <dd className="mt-0.5 font-mono tabular-nums text-fg">
-                    近 1 分 {bridgeStatus?.msgs_last_minute ?? 0}/{bridgeStatus?.max_msgs_per_minute ?? Number(account.config.max_msgs_per_minute ?? 8)}
-                    {" · "}
-                    近 1 时 {bridgeStatus?.msgs_last_hour ?? 0}/{bridgeStatus?.max_msgs_per_hour ?? Number(account.config.max_msgs_per_hour ?? 60)}
-                  </dd>
-                  <dd className="text-[11px] text-faint">
-                    {bridgeStatus?.quiet_hours
-                      ? `免打扰 ${bridgeStatus.quiet_hours}${bridgeStatus.in_quiet_hours ? "（生效中）" : ""}`
-                      : "未设置夜间免打扰"}
-                  </dd>
-                </div>
-              </dl>
             </div>
           )}
 
@@ -3263,64 +3230,79 @@ function ChannelAccountDetail({
 
         {!account.builtin && (
           <section>
-            <form className="flex flex-col gap-6" onSubmit={submit}>
+            <form className="flex flex-col gap-5" onSubmit={submit}>
               <fieldset className="channel-fieldset">
-                <legend>基本信息</legend>
+                <legend>基本设置</legend>
                 <FieldShell label="账号名称" required>
                   <input className="input" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
                 </FieldShell>
+                {wechat && (
+                  <div className="block min-w-0">
+                    <span className="mb-1.5 flex items-baseline gap-1.5 text-[13px]">
+                      <span className="font-medium text-muted">负责接待的 AI 员工</span>
+                      <span className="truncate text-2xs text-faint">修改后立即生效</span>
+                    </span>
+                    <ChannelAgentPicker account={account} conn={conn} readOnly={readOnly} />
+                  </div>
+                )}
+                {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
+                  {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : freeTextProfile ? (
+                    <input className="input font-mono" name="cli_profile" required autoComplete="off" spellCheck={false}
+                      value={currentProfile} onChange={(e) => setField("cli_profile", e.target.value)} />
+                  ) : (
+                    <Select name="cli_profile" aria-label="lark-cli Profile" required value={currentProfile}
+                      onChange={(v) => setField("cli_profile", v)} options={profileOptions} />
+                  )}
+                </FieldShell>}
+                {requiredFields.length > 0 && <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />}
               </fieldset>
-              {(requiredFields.length > 0 || larkCliMode || wechat) && (
-                <fieldset className="channel-fieldset">
-                  <legend>{wechat ? "AI 接待与防误回设置" : "凭据"}</legend>
-                  {wechat && (
-                    <div className="block min-w-0">
-                      <span className="mb-1.5 flex items-baseline gap-1.5 text-[13px]">
-                        <span className="font-medium text-muted">负责接待的 AI 员工</span>
-                        <span className="truncate text-2xs text-faint">修改后立即生效</span>
-                      </span>
-                      <ChannelAgentPicker account={account} conn={conn} readOnly={readOnly} />
+
+              {hasAdvancedSection && (
+                <AdvancedFields summary={detailAdvancedSummary}>
+                  {pacingFields.length > 0 && (
+                    <div className="flex flex-col gap-3 rounded-lg border border-line/60 bg-sunken/40 p-3">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-xs font-medium text-fg">防风控发送节奏</span>
+                        <span className="text-2xs text-faint">已启用统一默认节奏，非必要无需调整</span>
+                      </div>
+                      <ChannelSchemaFields schema={pacingFields} savedConfig={account.config} values={fields} onChange={setField} />
                     </div>
                   )}
-                  {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
-                    {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : freeTextProfile ? (
-                      <input className="input font-mono" name="cli_profile" required autoComplete="off" spellCheck={false}
-                        value={currentProfile} onChange={(e) => setField("cli_profile", e.target.value)} />
-                    ) : (
-                      <Select name="cli_profile" aria-label="lark-cli Profile" required value={currentProfile}
-                        onChange={(v) => setField("cli_profile", v)} options={profileOptions} />
-                    )}
-                  </FieldShell>}
-                  {requiredFields.length > 0 && <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />}
-                </fieldset>
-              )}
-              {pacingFields.length > 0 && (
-                <fieldset className="channel-fieldset">
-                  <legend>防风控发送节奏</legend>
-                  <ChannelSchemaFields schema={pacingFields} savedConfig={account.config} values={fields} onChange={setField} />
-                </fieldset>
-              )}
-              {optionalFields.length > 0 && (
-                <AdvancedFields summary={advancedSummary(optionalFields, { ...account.config, ...fields })}>
-                  <ChannelSchemaFields schema={optionalFields} savedConfig={account.config} values={fields} onChange={setField} />
+                  {optionalFields.length > 0 && <ChannelSchemaFields schema={optionalFields} savedConfig={account.config} values={fields} onChange={setField} />}
+                  {wechatHomeBridge && !readOnly && account.enabled && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-3">
+                      <span className="text-2xs text-muted">设备绑定与密钥维护</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
+                          <button type="button" className="btn-outline h-8 px-2.5 text-xs" disabled={actionBusy} onClick={() => void runBridgeControl("unbind_bridge")}>
+                            <Unlink className="h-3.5 w-3.5" />
+                            解除当前电脑绑定
+                          </button>
+                        ) : null}
+                        <button type="button" className="btn-outline h-8 px-2.5 text-xs" disabled={actionBusy} onClick={() => void runBridgeControl("rotate_token")}>
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          重置连接密钥
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </AdvancedFields>
               )}
+
               {error && <p className="text-danger" role="alert">{error}</p>}
-              <div className="flex items-center gap-2">
-                <button className="btn-primary" disabled={readOnly || busy || !dirty}>
-                  {busy && <Spinner />}
-                  保存
-                </button>
-                {dirty && !busy && <button type="button" className="btn-ghost" onClick={reset}>放弃更改</button>}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/70 pt-4">
+                <div className="flex items-center gap-2">
+                  <button className="btn-primary" disabled={readOnly || busy || !dirty}>
+                    {busy && <Spinner />}
+                    保存
+                  </button>
+                  {dirty && !busy && <button type="button" className="btn-ghost" onClick={reset}>放弃更改</button>}
+                </div>
+                {!readOnly && (
+                  <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除账号</button>
+                )}
               </div>
             </form>
-          </section>
-        )}
-
-        {!account.builtin && !readOnly && (
-          <section className="flex-row flex-wrap items-center justify-between gap-3">
-            <h2>删除账号</h2>
-            <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除账号</button>
           </section>
         )}
               </div>

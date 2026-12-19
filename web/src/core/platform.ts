@@ -112,6 +112,14 @@ export interface DesktopHostState {
   port: number;
   error?: string | null;
 }
+export interface DesktopWorkspaceMigrationResult {
+  ok: boolean;
+  from?: string;
+  to?: string;
+  trashedOld?: boolean;
+  copiedFiles?: number;
+  error?: string;
+}
 /** 桌面端窗口外壳主题：外观、深浅、窗口底色与 Windows 右上角按钮图标色（#rrggbb） */
 export interface WindowTheme {
   appearance: "light" | "dark" | "system";
@@ -158,6 +166,12 @@ export interface Platform {
   setRole?(role: DesktopRole): Promise<DesktopHostState>;
   /** 设置 AI 服务端模式下的关闭窗口行为 */
   setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
+  /** 桌面端：弹出系统文件夹选择器挑选新工作区目录 */
+  pickWorkspaceFolder?(): Promise<{ cancelled: boolean; path?: string }>;
+  /** 桌面端：停止本地服务、完整复制校验文件、切换配置并自动重启服务 */
+  migrateWorkspace?(targetDir: string): Promise<DesktopWorkspaceMigrationResult>;
+  /** 桌面端：在系统文件管理器（Finder / 资源管理器）中打开工作区目录 */
+  openWorkspaceFolder?(): Promise<{ ok: boolean }>;
   /** 回复主进程的关闭窗口确认请求 */
   respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
   /** 通知主进程前端已弹出关闭确认框，取消原生兜底弹窗计时 */

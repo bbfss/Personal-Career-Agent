@@ -44,6 +44,8 @@ describe("settings fuzzy search engine", () => {
     expect(searchSettings("客户档案")[0]?.item.id).toBe("profile-dock");
     expect(searchSettings("云同步").some((r) => r.item.id === "account-profile")).toBe(true);
     expect(searchSettings("绑定微信").some((r) => r.item.id === "login-methods")).toBe(true);
+    expect(searchSettings("工作区 迁移")[0]?.item.id).toBe("health-workspace");
+    expect(searchSettings("qianyi")[0]?.item.id).toBe("health-workspace");
   });
 
   it("filters platform- and host-gated items accurately", () => {
