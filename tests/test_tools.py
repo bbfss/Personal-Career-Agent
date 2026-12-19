@@ -53,20 +53,23 @@ def err(res):
 
 
 def test_all_tools_registered():
-    expected = {"search_wiki", "search_chat_history", "check_job_available", "handoff_human",
-                "send_message", "send_file", "amap_query", "get_rider_profile", "update_rider_profile"}
+    expected = {"search_wiki", "search_chat_history", "handoff_human",
+                "send_message", "send_file", "send_map_location", "amap_query", "get_rider_profile", "update_rider_profile"}
     assert expected <= set(TOOLS)
+    assert "check_job_available" not in TOOLS
     for name in expected:
         s = TOOLS[name].schema()["function"]
         assert s["parameters"]["type"] == "object" and s["description"]
-    assert {n for n in expected if TOOLS[n].writes} == {"handoff_human", "send_message", "send_file", "update_rider_profile"}
+    assert {n for n in expected if TOOLS[n].writes} == {"handoff_human", "send_message", "send_file", "send_map_location", "update_rider_profile"}
 
 
 # ---- search_wiki ----
 def test_search_wiki_hits_job(ctx):
     res = ok(call_tool(ctx, "search_wiki", {"query": "杭州东站 晚班 兼职"}))
     assert res[0]["path"] == "jobs/hz-sc-002.md"
-    assert res[0]["meta"]["id"] == "hz-sc-002" and res[0]["snippet"]
+    assert res[0]["meta"]["id"] == "hz-sc-002" and res[0]["meta"]["remaining"] == 5 and res[0]["snippet"]
+    full = ok(call_tool(ctx, "search_wiki", {"query": "星光大道", "category": "jobs"}))
+    assert full[0]["meta"]["id"] == "hz-bj-003" and full[0]["meta"]["remaining"] == 0
 
 
 def test_search_wiki_category_general(ctx):
@@ -117,54 +120,22 @@ def test_search_chat_history(ctx):
     assert "scope" in err(call_tool(ctx, "search_chat_history", {"query": "兼职", "scope": "x"}))
 
 
-# ---- check_job_available ----
-def test_check_job_filters_full_and_paused(ctx):
-    res = ok(call_tool(ctx, "check_job_available", {"limit": 50}))
-    ids = {j["id"] for j in res["jobs"]}
-    assert ids == {"hz-xh-001", "hz-sc-002", "sh-hp-004", "sh-xh-005"}
-    assert {j["id"]: j["remaining"] for j in res["jobs"]}["sh-xh-005"] == 1
-    assert "招满" in ok(call_tool(ctx, "check_job_available", {"job_id": "hz-bj-003"}))["note"]
-    assert "paused" in ok(call_tool(ctx, "check_job_available", {"job_id": "sh-pd-006"}))["note"]
-    shift = ok(call_tool(ctx, "check_job_available", {"city": "上海", "shift": "兼职"}))
-    assert [j["id"] for j in shift["jobs"]] == ["sh-xh-005"]
-    full_kw = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "keyword": "星光大道"}))
-    assert full_kw["total"] == 0 and full_kw["unavailable"][0]["id"] == "hz-bj-003"
-    assert "招满" in full_kw["note"]
-    assert "底薪" in full_kw["unavailable"][0]["details"]
-    xh = next(j for j in res["jobs"] if j["id"] == "hz-xh-001")
-    assert xh["requirements"] and "300" in xh["details"]
-    full_by_id = ok(call_tool(ctx, "check_job_available", {"job_id": "hz-bj-003"}))
-    assert full_by_id["unavailable"][0]["id"] == "hz-bj-003" and "details" in full_by_id["unavailable"][0]
-
-
-def test_check_job_empty_catalog_signal(ctx):
-    for f in ctx.workspace.jobs_dir.glob("*.md"):
-        f.unlink()
-    res = ok(call_tool(ctx, "check_job_available", {"limit": 20}))
-    assert res["total"] == 0 and res["catalog_empty"] is True
-    assert "可放宽" not in res["note"]
-
-
-def test_check_job_sorted_by_near(ctx, monkeypatch):
-    ctx.config["amap_key"] = "test"
-    calls = []
-
-    def fake_geocode(_ctx, address, city=None):
-        calls.append(address)
-        return (120.2130, 30.2900) if "东站" in address else None
-
-    monkeypatch.setattr(amap_query, "geocode", fake_geocode)
-    res = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "near": "杭州东站附近"}))
-    assert [j["id"] for j in res["jobs"]] == ["hz-sc-002", "hz-xh-001"]
-    assert res["jobs"][0]["distance_km"] < 1 < res["jobs"][1]["distance_km"]
-    near = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "near": "杭州东站附近", "max_km": 3}))
-    assert [j["id"] for j in near["jobs"]] == ["hz-sc-002"]
-
-
-def test_check_job_near_without_key(ctx):
-    res = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "near": "杭州东站"}))
-    assert len(res["jobs"]) == 2 and "高德 key" in res["note"]
-    assert "distance_km" not in res["jobs"][0]
+# ---- send_map_location (direct address/coords from wiki) ----
+def test_send_map_location_accepts_direct_coords_and_address(ctx, monkeypatch):
+    res = ok(call_tool(ctx, "send_map_location", {
+        "title": "快驰配送·文三路站",
+        "address": "杭州市西湖区文三路与学院路交叉口附近",
+        "longitude": 120.1408,
+        "latitude": 30.2779,
+    }))
+    assert res["delivery"] == "local" and "120.1408" in res["map_url"]
+    monkeypatch.setattr(amap_query, "geocode", lambda _ctx, addr, city=None: (120.2130, 30.2900))
+    res2 = ok(call_tool(ctx, "send_map_location", {
+        "title": "杭州东站",
+        "address": "杭州市上城区天城路杭州东站东广场附近",
+        "city": "杭州",
+    }))
+    assert res2["delivery"] == "local" and "120.213" in res2["map_url"]
 
 
 # ---- handoff_human ----
@@ -371,17 +342,16 @@ def test_rider_profile_update(ctx):
     assert any({"type": "contact", "contact_id": "demo-r001"}.items() <= ev.items() for ev in events)
 
 
-def test_unknown_headcount_is_available(ctx):
-    """名额为空（待确认）的在招岗位照常返回，并提示需核实。"""
+def test_unknown_headcount_omits_remaining_in_wiki_meta(ctx):
+    """名额为空（待确认）的岗位在 search_wiki meta 中不伪造数字 remaining。"""
     from core.workspace import dump_doc, parse_doc
     p = next(ctx.workspace.jobs_dir.glob("*.md"))
     doc = parse_doc(p)
     doc.meta.update(status="open", headcount=None, filled=None)
     p.write_text(dump_doc(doc), encoding="utf-8")
-    r = call_tool(ctx, "check_job_available", {"job_id": doc.id})
-    assert r["ok"], r
-    jobs = r["result"]["jobs"] if isinstance(r["result"], dict) else r["result"]
-    assert jobs and jobs[0]["remaining"] is None and jobs[0]["quota"]
+    r = ok(call_tool(ctx, "search_wiki", {"query": doc.meta.get("title") or doc.id, "category": "jobs"}))
+    hit = next(x for x in r if x["meta"]["id"] == doc.id)
+    assert "remaining" not in hit["meta"]
 
 
 def test_rider_bubbles_strip_copied_colleague_marker():

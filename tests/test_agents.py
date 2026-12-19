@@ -173,7 +173,8 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     # 小骑：工具不限
     agent_loop.run_turn(ctx_of(client, "demo-r001"), "demo-r001", force=True)
     names = {t["function"]["name"] for t in seen[-1]["tools"]}
-    assert {"send_message", "check_job_available", "get_rider_profile", "update_rider_profile"} <= names
+    assert {"send_message", "search_wiki", "get_rider_profile", "update_rider_profile"} <= names
+    assert "check_job_available" not in names
     assert "小骑" in seen[-1]["messages"][0]["content"]
 
     # 草稿模式与自动回复共用完整工具 Schema（含写工具），但写工具被暂存而不直接执行

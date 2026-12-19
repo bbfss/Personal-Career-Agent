@@ -906,7 +906,7 @@ def test_assistant_general_prompt_and_empty_catalog_alert_flow(client, monkeypat
     assert not industry.findall(json.dumps(assistant.TOOLS, ensure_ascii=False))
     assert "使用与资料缺口" in prompt_text and "技术支持" in prompt_text
 
-    # 切回骑手预设，清空岗位目录并验证：1) check_job_available 返回 catalog_empty；2) 触发早停不死循环并写入告警箱
+    # 切回骑手预设，清空岗位目录并验证：1) search_wiki(category="jobs") 触发空库早停；2) 写入 usage_gap 告警箱
     client.state.ws.root.joinpath("workspace.yaml").write_text("name: 招聘测试\ndescription: ''\npreset: rider\n", encoding="utf-8")
     for jf in client.state.ws.jobs_dir.glob("*.md"):
         jf.unlink()
@@ -920,7 +920,7 @@ def test_assistant_general_prompt_and_empty_catalog_alert_flow(client, monkeypat
         seen_messages.append(messages)
         if len(seen_messages) == 1:
             return {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c1", "function": {"name": "check_job_available", "arguments": '{"limit": 20}'}}
+                {"id": "c1", "function": {"name": "search_wiki", "arguments": '{"query": "杭州 入职 站点", "category": "jobs"}'}}
             ]}
         assert any("对应业务资料目录当前为空" in str(m.get("content", "")) for m in messages if m.get("role") == "system")
         return {"role": "assistant", "content": None, "tool_calls": [

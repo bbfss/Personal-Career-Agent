@@ -67,14 +67,14 @@ def test_example_plugins_and_visibility(client, workspace):
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")} == {
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")
     }
-    assert len(tool_names(client)) == 11
+    assert len(tool_names(client)) == 10
     assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
     for pid, count in (("google-calendar", 3), ("outlook", 4), ("gmail", 2)):
         declared = catalog[pid]["tools"]
         assert len(declared) == count and all(not tool["available"] for tool in declared)
         assert {tool["name"] for tool in declared}.isdisjoint(tool_names(client))
     assert {t["name"] for t in catalog["riders"]["tools"]} == {
-        "get_rider_profile", "update_rider_profile", "schedule_interview", "check_job_available",
+        "get_rider_profile", "update_rider_profile", "schedule_interview",
     }
     assert {t["name"] for t in catalog["messaging"]["tools"]} == {
         "send_message", "send_file", "send_map_location", "search_chat_history",

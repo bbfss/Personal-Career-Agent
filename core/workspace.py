@@ -36,7 +36,7 @@ DOMAIN_SENSITIVE_KEYWORDS = (
     "返现", "违约金", "免费", "免押", "包吃", "包住", "借支", "奖励", "结算", "优惠", "减免",
 )
 
-# 岗位头部字段（check_job_available 依赖这些名字）
+# 岗位头部字段（知识库检索与岗位页使用这些名字）
 JOB_FIELDS = {
     "id": "岗位编号", "title": "岗位名称", "company": "合作方/站点", "city": "城市", "district": "区县",
     "address": "工作地点", "location": "经纬度 'lng,lat'（可空，空时按 address 地理编码）",

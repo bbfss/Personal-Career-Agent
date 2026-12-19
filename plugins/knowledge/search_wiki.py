@@ -43,6 +43,16 @@ def _title(doc: Doc) -> str:
     return m.group(1).strip() if m else doc.path.stem
 
 
+def _job_meta(meta: dict) -> dict:
+    out = dict(meta)
+    if out.get("headcount") not in (None, ""):
+        try:
+            out["remaining"] = int(out.get("headcount") or 0) - int(out.get("filled") or 0)
+        except (TypeError, ValueError):
+            pass
+    return jsonable(out)
+
+
 def _meta_text(doc: Doc) -> str:
     parts = []
     for k in _META_KEYS:
@@ -60,7 +70,7 @@ def _meta_text(doc: Doc) -> str:
         "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
         "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
         "如果对方一次问多个主题（如同时问押金、电动车、带啥材料），直接用 queries 数组在单次调用里批量检索并合并去重返回，不必拆成多轮。"
-        "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
+        "需要算距离、查路线或发定位时，先用本工具查出对应文档里的地址、坐标和名额等字段，再填入 amap_query 或 send_map_location；查以前聊过什么用 search_chat_history。"
         "按相关度排序，snippet 包含每篇命中文档的完整可见正文，岗位文档另附头部字段 meta。"
     ),
     parameters={
@@ -164,7 +174,7 @@ def search_wiki(
                 "score": round(score, 3),
             }
             if is_job:
-                item["meta"] = jsonable(doc.meta)
+                item["meta"] = _job_meta(doc.meta)
             out.append(item)
         return out
 
@@ -212,7 +222,7 @@ def search_wiki(
             "matched_queries": entry["matched_queries"],
         }
         if entry["is_job"]:
-            item["meta"] = jsonable(doc.meta)
+            item["meta"] = _job_meta(doc.meta)
         out.append(item)
     return out
 

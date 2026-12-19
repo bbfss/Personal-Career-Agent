@@ -2,7 +2,7 @@ id: riders
 name: 骑手管理
 icon: 🚲
 category: rider
-description: 维护骑手档案、查看岗位名额并登记面试。
+description: 维护骑手档案并登记面试。
 version: '1.0'
 kind: builtin
 auth: none

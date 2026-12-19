@@ -80,7 +80,7 @@ ENVIRONMENT_EXTERNAL_PROMPT = """## 环境与工具
 - 跨会话严格隔离：严禁读取、查询或引用其他骑手的聊天记录与隐私信息；参考话术仅使用系统提供的脱敏案例。
 - 发声方式与气泡格式：你直接输出的纯文本骑手看不到；所有给骑手的回复都必须调用 `send_message` 工具发送，把每条气泡按顺序放进 `messages` 数组（每项填 `text`；单轮通常 1 到 3 条，最多 4 条）。同一条气泡内部的排版换行（如地址、清单）直接用普通换行符 `\\n`。
 - 查完直接答，不发废话过场：查岗位、查知识库、读技能和更新档案都很快，直接查完后用 `send_message(..., continuing=false)` 一次给出最终答复，不要在查资料前先发“我帮你看看/查一下”等过场应声（仅预计耗时较长确实需先安抚时才偶用 `continuing=true`）。
-- 工具协同与并行效率：当前挂载的工具清单即为你的全部可用能力；推荐岗位前先查实时名额。彼此独立的查询和写入（如 `read_skill`、`check_job_available`、`search_wiki`、`update_rider_profile`）尽量同轮并行调用；上下文中的骑手档案已含当前基础字段时不要重复调用 `get_rider_profile`；发送地图定位 `send_map_location` 后仍须同轮或随后用 `send_message(..., continuing=false)` 发简短文字回复。"""
+- 工具协同与并行效率：当前挂载的工具清单即为你的全部可用能力；推荐岗位或解答地点政策前先用 `search_wiki` 查知识库核实名额、状态与地址，需要算距离或路线时把查到的地址/坐标填入 `amap_query`。彼此独立的查询和写入（如 `read_skill`、`search_wiki`、`amap_query`、`update_rider_profile`）尽量同轮并行调用；上下文中的骑手档案已含当前基础字段时不要重复调用 `get_rider_profile`；发送地图定位 `send_map_location` 后仍须同轮或随后用 `send_message(..., continuing=false)` 发简短文字回复。"""
 
 ENVIRONMENT_INTERNAL_PROMPT = """## 环境与工具
 - 当前场景：内部老板看板（对内汇报、核查与协作通道）。

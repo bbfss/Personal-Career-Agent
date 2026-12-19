@@ -51,8 +51,8 @@ from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 8
 DEFAULT_MAX_BUBBLES = 4
-_VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill", "check_job_available"})
-_SEARCH_LOOP_TOOLS = frozenset({"search_wiki", "check_job_available"})
+_VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill"})
+_SEARCH_LOOP_TOOLS = frozenset({"search_wiki"})
 _CATALOG_EMPTY_REMINDER = (
     "对应业务资料目录当前为空，不要继续换词重复查询该目录。"
     "请先完成已确认的必要记录或转交动作，再结合现有资料与边界原则直接调用 "
@@ -980,12 +980,13 @@ def _run_tool_rounds(
             deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
         ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
-        call_name_by_id = {c["id"]: c["function"]["name"] for c in normalized_calls}
+        call_by_id = {c["id"]: c for c in normalized_calls}
         round_catalog_empty = False
         for tm in tool_msgs:
             if tm.get("role") != "tool":
                 continue
-            tname = call_name_by_id.get(str(tm.get("tool_call_id") or ""), "")
+            call_obj = call_by_id.get(str(tm.get("tool_call_id") or ""))
+            tname = (call_obj.get("function") or {}).get("name", "") if call_obj else ""
             if tname not in _SEARCH_LOOP_TOOLS:
                 continue
             search_calls_seen += 1
@@ -1010,7 +1011,24 @@ def _run_tool_rounds(
                     )
             elif isinstance(res_body, list) and len(res_body) == 0:
                 empty_search_calls += 1
-                if tname == "search_wiki" and not ctx.workspace.wiki_docs(actor="agent"):
+                try:
+                    call_args = json.loads(((call_obj or {}).get("function") or {}).get("arguments") or "{}")
+                except ValueError:
+                    call_args = {}
+                req_cat = str(call_args.get("category") or "").strip() if isinstance(call_args, dict) else ""
+                if tname == "search_wiki" and req_cat == "jobs" and not ctx.workspace.jobs(actor="agent"):
+                    round_catalog_empty = True
+                    if "jobs" not in reported_empty_catalogs:
+                        reported_empty_catalogs.add("jobs")
+                        _record_system_alert(
+                            ctx,
+                            "usage_gap",
+                            "knowledge",
+                            "AI 员工接待时查询对应知识库文档目录为空，无法获取相关明细",
+                            detail="涉及目录：jobs；请在知识库补充对应说明文档，补充后 AI 即可自动查询答复。",
+                            contact_id=contact_id,
+                        )
+                elif tname == "search_wiki" and not ctx.workspace.wiki_docs(actor="agent"):
                     round_catalog_empty = True
                     if "wiki" not in reported_empty_catalogs:
                         reported_empty_catalogs.add("wiki")
