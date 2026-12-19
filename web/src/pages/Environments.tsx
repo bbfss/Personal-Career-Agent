@@ -19,7 +19,7 @@ import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select,
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
 import { EmailOtp, LoginForm, PROVIDER, signOut, startOAuth, useProviders, type LoginStepHeader, type OAuthId } from "../Gate";
-import { scrollToSettingsTarget, SettingsRow, SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
+import { SettingsRow, SettingsSection, useSettingsRevealDisclosure } from "../components/SettingsModal";
 
 export { SettingsRow, SettingsSection };
 
@@ -1621,27 +1621,9 @@ function LoginModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   );
 }
 
-/** 已绑定登录方式的小图标组 */
-function MethodIcons({ identities }: { identities: CloudIdentity[] }) {
-  const ids = [...new Set(identities.map((i) => i.provider))];
-  if (!ids.length) return null;
-  return (
-    <span aria-hidden className="flex -space-x-1">
-      {ids.slice(0, 3).map((id) => {
-        const Icon = PROVIDER[id].icon;
-        return (
-          <span key={id} className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-panel ring-1 ring-line/70 [&_svg]:h-3 [&_svg]:w-3">
-            <Icon />
-          </span>
-        );
-      })}
-    </span>
-  );
-}
-
-/** 顶部账号卡：直接展示已登录账号信息、头像更换与昵称编辑，以及登录方式绑定入口 */
-function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
-  hasOtherOnlineServer: boolean; onLan: () => void; onManageLogin: () => void;
+/** 顶部账号卡：直接展示已登录账号信息、头像更换与昵称编辑 */
+function AccountHeader({ hasOtherOnlineServer, onLan }: {
+  hasOtherOnlineServer: boolean; onLan: () => void;
 }) {
   const st = useEnrollState();
   const { local } = useDevices();
@@ -1849,9 +1831,6 @@ function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <button type="button" className="btn-outline" onClick={onManageLogin}>
-              <MethodIcons identities={st.identities} />登录方式
-            </button>
             <button type="button" className="btn-ghost" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>
               <LogOut className="h-4 w-4" aria-hidden />退出登录
             </button>
@@ -1871,24 +1850,17 @@ function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
 
 // ---------------------------------------------------------------- 访问与安全（折叠收纳，不抢地图焦点）
 
-function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, openNonce = 0, children }: {
-  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; openNonce?: number; children: ReactNode;
+function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, children }: {
+  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const revealNonce = useSettingsRevealDisclosure(disclosureId);
-  const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (revealNonce > 0) setOpen(true);
   }, [revealNonce]);
-  useEffect(() => {
-    if (!openNonce) return;
-    setOpen(true);
-    const el = rootRef.current;
-    if (el) requestAnimationFrame(() => scrollToSettingsTarget(el));
-  }, [openNonce]);
   const id = useId();
   return (
-    <div ref={rootRef} id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
+    <div id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
       <button
         type="button"
         aria-expanded={open}
@@ -2043,7 +2015,7 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
   );
 }
 
-function AccessSecurity({ hasLanServer, loginNonce }: { hasLanServer: boolean; loginNonce: number }) {
+function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const st = useEnrollState();
   const signedIn = !!st.account;
   const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
@@ -2064,7 +2036,6 @@ function AccessSecurity({ hasLanServer, loginNonce }: { hasLanServer: boolean; l
         <Disclosure
           targetId="setting-login-methods"
           disclosureId="login-methods"
-          openNonce={loginNonce}
           icon={<KeyRound />}
           title="登录方式"
           summary={methods.length ? `已绑定 ${methods.join(" · ")}` : "绑定邮箱或第三方应用"}
@@ -2095,7 +2066,6 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const localIsServer = !controlOnly && !local.isRemoteOnly;
   const [adding, setAdding] = useState(routeId === "add");
   const [lan, setLan] = useState(routeId === "lan");
-  const [loginNonce, setLoginNonce] = useState(0);
   const [routesTargetId, setRoutesTargetId] = useState<string | null>(null);
   useEffect(() => {
     if (routeId === "lan") setLan(true);
@@ -2224,7 +2194,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
 
   return (
     <Page title="环境与账号" wide>
-      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} onManageLogin={() => setLoginNonce((n) => n + 1)} />
+      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} />
       {st.account && <EnrollWait />}
       <SettingsSection id="setting-topology" title="连接拓扑"
         titleAction={roomForMap ? (
@@ -2257,7 +2227,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         )}
       </SettingsSection>
-      <AccessSecurity hasLanServer={hasLanServer} loginNonce={loginNonce} />
+      <AccessSecurity hasLanServer={hasLanServer} />
       <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }}
         localId={info?.device_id} localName={info?.name} localClient={!controlOnly ? local.client : undefined} />
       <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />
