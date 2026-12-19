@@ -8,12 +8,13 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  addDevice, addDeviceRoute, ApiError, connectByDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, formatAccessPassword,
-  formatDeviceCode, isControlOnly, parseDeviceCodePaste, parsePairing, platform, refreshDirectory, removeDeviceRoute, renameEndpoint,
-  reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope, unlinkIdentity,
-  updateAccountProfile, useAccount, useDesktopHostState, useDevices, watchDevices,
+  addDevice, addDeviceRoute, ApiError, completePairApproval, connectByDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice,
+  formatAccessPassword, formatDeviceCode, isControlOnly, parseDeviceCodePaste, parsePairing, platform, pollPairApproval,
+  refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, requestPairApproval, retryDevice, revokeLanGuest, revokeMember,
+  routesOf, setDesktopRole, setDeviceEnabled, setScope, unlinkIdentity, updateAccountProfile, useAccount, useDesktopHostState, useDevices,
+  watchDevices,
   type AccountMember, type ApiClient, type DeviceAccessCodeInfo, type DeviceKey, type DeviceRoute, type DeviceStatus, type DiscoveredPeer,
-  type NetworkAccess, type RouteKind, type SavedDevice, type SshTunnelInfo,
+  type EnvInfo, type NetworkAccess, type RouteKind, type SavedDevice, type SshTunnelInfo,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from "../core/cp-types";
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useMedia } from "../ui";
@@ -621,12 +622,13 @@ function platformIconSmall(plat: string) {
   return <Monitor className="h-4 w-4" />;
 }
 
-/** 附近设备自动发现面板：打开自动扫描同局域网 UDP 与本机 Tailscale 在线 Peer，点击卡片输 6 位密码直连 */
+/** 附近设备自动发现面板：打开自动扫描同局域网 UDP 与本机 Tailscale 在线 Peer，支持「弹窗一键批准（免密）」或「输入 6 位密码」双模式直连 */
 function NearbyDiscoveryPanel({
   onDone,
   onSwitchCode,
   localId,
   localName,
+  localPlatform,
   localClient,
   knownDeviceIds,
 }: {
@@ -634,6 +636,7 @@ function NearbyDiscoveryPanel({
   onSwitchCode: () => void;
   localId?: string;
   localName?: string;
+  localPlatform?: string;
   localClient?: ApiClient;
   knownDeviceIds: Set<string>;
 }) {
@@ -642,10 +645,19 @@ function NearbyDiscoveryPanel({
   const [tsRunning, setTsRunning] = useState(false);
   const [scanErr, setScanErr] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [connectMode, setConnectMode] = useState<"approval" | "password">("approval");
   const [password, setPassword] = useState("");
   const [persistent, setPersistent] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [connectErr, setConnectErr] = useState("");
+  const [waitingReq, setWaitingReq] = useState<{
+    peer: DiscoveredPeer;
+    requestId: string;
+    pollSecret: string;
+    verifyCode: string;
+    expiresAt: number;
+    info: EnvInfo;
+  } | null>(null);
   const controlOnly = isControlOnly();
 
   const scan = async () => {
@@ -669,7 +681,88 @@ function NearbyDiscoveryPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localClient, controlOnly]);
 
-  const connectPeer = async (peer: DiscoveredPeer) => {
+  // 轮询对方弹窗审批结果：对方一点「允许连接」即刻单次领取令牌完成直连
+  useEffect(() => {
+    if (!waitingReq) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const res = await pollPairApproval(waitingReq.peer.url, waitingReq.requestId, waitingReq.pollSecret);
+        if (cancelled) return;
+        if (res.status === "approved" && res.token) {
+          const d = completePairApproval(
+            waitingReq.peer.url,
+            waitingReq.info,
+            { token: res.token, scopes: res.scopes ?? ["read", "operate"] },
+            { kind: waitingReq.peer.kind, extraRoutes: waitingReq.peer.routes },
+          );
+          setWaitingReq(null);
+          toast(`已连接 ${d.name}${res.temporary ? "（24 小时临时权限）" : ""}`, "ok");
+          onDone();
+          return;
+        }
+        if (res.status === "denied") {
+          setWaitingReq(null);
+          setConnectErr("对方已拒绝本次连接请求");
+          return;
+        }
+        if (res.status === "expired") {
+          setWaitingReq(null);
+          setConnectErr("连接请求已超时，可重新发送或改用 6 位密码连接");
+          return;
+        }
+      } catch (e) {
+        if (cancelled) return;
+        const st = (e as { status?: number })?.status;
+        if (st === 401 || st === 404) {
+          setWaitingReq(null);
+          setConnectErr("连接请求已失效，请重新发起");
+          return;
+        }
+      }
+      if (!cancelled) timer = setTimeout(() => void poll(), 1200);
+    };
+    timer = setTimeout(() => void poll(), 900);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [waitingReq, onDone]);
+
+  const sendApprovalRequest = async (peer: DiscoveredPeer) => {
+    setConnecting(true);
+    setConnectErr("");
+    try {
+      const req = await requestPairApproval(peer.url, {
+        localId,
+        label: localName ? `${localName}` : "附近设备",
+        platform: localPlatform || "unknown",
+        persistent,
+      });
+      setWaitingReq({
+        peer,
+        requestId: req.request_id,
+        pollSecret: req.poll_secret,
+        verifyCode: req.verify_code,
+        expiresAt: req.expires_at,
+        info: req.info,
+      });
+    } catch (e) {
+      const st = (e as { status?: number })?.status;
+      if (st === 404) {
+        setConnectMode("password");
+        setConnectErr("对方版本暂不支持弹窗确认，请输入对方 6 位访问密码");
+      } else {
+        setConnectErr(errText(e));
+      }
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const connectPeerByPassword = async (peer: DiscoveredPeer) => {
     const clean = password.replace(/[\s-]+/g, "").toUpperCase();
     if (clean.length < 4) return setConnectErr("请输入对方设备上显示的 6 位访问密码");
     setConnecting(true);
@@ -740,6 +833,7 @@ function NearbyDiscoveryPanel({
           {peers.map((peer) => {
             const active = selectedId === peer.device_id;
             const added = knownDeviceIds.has(peer.device_id);
+            const waitingThis = waitingReq?.peer.device_id === peer.device_id ? waitingReq : null;
             return (
               <li key={peer.device_id} className="overflow-hidden rounded-xl border border-line/70 bg-panel">
                 <div className="flex items-center gap-3 px-3.5 py-2.5">
@@ -763,9 +857,12 @@ function NearbyDiscoveryPanel({
                     onClick={() => {
                       if (active) {
                         setSelectedId(null);
+                        setWaitingReq(null);
                         setConnectErr("");
                       } else {
                         setSelectedId(peer.device_id);
+                        setConnectMode("approval");
+                        setWaitingReq(null);
                         setPassword("");
                         setPersistent(false);
                         setConnectErr("");
@@ -776,30 +873,87 @@ function NearbyDiscoveryPanel({
                   </button>
                 </div>
                 {active && (
-                  <form
-                    className="flex flex-col gap-2.5 border-t border-line/55 bg-sunken/35 px-3.5 py-3"
-                    onSubmit={(e) => { e.preventDefault(); void connectPeer(peer); }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <input
-                        className="input h-8 flex-1 font-mono uppercase tracking-[0.14em]"
-                        value={password}
-                        onChange={(e) => setPassword(formatAccessPassword(e.target.value))}
-                        placeholder="输入 6 位访问密码（如 K7M 49P）"
-                        autoFocus
-                        spellCheck={false}
-                        autoCapitalize="characters"
-                      />
-                      <button type="submit" className="btn-primary h-8 shrink-0 px-3 text-xs" disabled={connecting}>
-                        {connecting ? <Spinner /> : "确认连接"}
-                      </button>
-                    </div>
-                    <label className="check-row text-2xs text-muted">
-                      <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
-                      长期信任此设备（不勾选则 24 小时后自动失效）
-                    </label>
+                  <div className="flex flex-col gap-2.5 border-t border-line/55 bg-sunken/35 px-3.5 py-3">
+                    {waitingThis ? (
+                      <div className="flex flex-col gap-2.5">
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary-soft/50 px-3 py-2">
+                          <span className="flex items-center gap-2 text-xs font-medium text-fg">
+                            <Spinner className="h-3.5 w-3.5 text-primary" />
+                            等待对方弹窗点击「允许连接」…
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded bg-panel px-2 py-0.5 font-mono text-xs font-semibold tracking-[0.16em] tabular-nums text-fg">
+                            <span className="font-sans text-[10px] font-normal tracking-normal text-muted">核对码</span>
+                            {waitingThis.verifyCode}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-2xs text-muted">
+                          <span>对方屏幕右上角会自动弹出确认卡片，无需抄密码</span>
+                          <button type="button" className="btn-ghost h-7 shrink-0 px-2 text-2xs" onClick={() => setWaitingReq(null)}>
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    ) : connectMode === "approval" ? (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            className="btn-primary h-8 px-3.5 text-xs"
+                            disabled={connecting}
+                            onClick={() => void sendApprovalRequest(peer)}
+                          >
+                            {connecting ? <Spinner /> : "请求对方批准"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost h-8 px-2.5 text-2xs"
+                            disabled={connecting}
+                            onClick={() => { setConnectMode("password"); setConnectErr(""); }}
+                          >
+                            对方不在旁？输入 6 位密码
+                          </button>
+                        </div>
+                        <label className="check-row text-2xs text-muted">
+                          <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
+                          长期信任此设备（不勾选则 24 小时后自动失效）
+                        </label>
+                      </>
+                    ) : (
+                      <form
+                        className="flex flex-col gap-2.5"
+                        onSubmit={(e) => { e.preventDefault(); void connectPeerByPassword(peer); }}
+                      >
+                        <div className="flex items-center gap-2">
+                          <input
+                            className="input h-8 flex-1 font-mono uppercase tracking-[0.14em]"
+                            value={password}
+                            onChange={(e) => setPassword(formatAccessPassword(e.target.value))}
+                            placeholder="输入 6 位访问密码（如 K7M 49P）"
+                            autoFocus
+                            spellCheck={false}
+                            autoCapitalize="characters"
+                          />
+                          <button type="submit" className="btn-primary h-8 shrink-0 px-3 text-xs" disabled={connecting}>
+                            {connecting ? <Spinner /> : "确认连接"}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="check-row text-2xs text-muted">
+                            <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
+                            长期信任此设备（不勾选则 24 小时后自动失效）
+                          </label>
+                          <button
+                            type="button"
+                            className="text-action text-2xs"
+                            onClick={() => { setConnectMode("approval"); setConnectErr(""); }}
+                          >
+                            改用弹窗请求批准
+                          </button>
+                        </div>
+                      </form>
+                    )}
                     {connectErr && <p role="alert" className="text-2xs text-danger">{connectErr}</p>}
-                  </form>
+                  </div>
                 )}
               </li>
             );
@@ -1081,6 +1235,7 @@ function AddEnvironmentModal({
   onClose,
   localId,
   localName,
+  localPlatform,
   localClient,
   knownDeviceIds,
 }: {
@@ -1089,6 +1244,7 @@ function AddEnvironmentModal({
   onClose: () => void;
   localId?: string;
   localName?: string;
+  localPlatform?: string;
   localClient?: ApiClient;
   knownDeviceIds: Set<string>;
 }) {
@@ -1168,6 +1324,7 @@ function AddEnvironmentModal({
               onSwitchCode={() => setTab("code")}
               localId={localId}
               localName={localName}
+              localPlatform={localPlatform}
               localClient={localClient}
               knownDeviceIds={knownDeviceIds}
             />
@@ -2826,6 +2983,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
         onClose={() => { setAdding(false); leaveRoute(); }}
         localId={info?.device_id}
         localName={info?.name}
+        localPlatform={info?.platform}
         localClient={!controlOnly ? local.client : undefined}
         knownDeviceIds={new Set(devices.map((d) => d.id))}
       />

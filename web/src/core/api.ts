@@ -224,6 +224,17 @@ export interface ResolvedDeviceCode {
   online: boolean;
   same_account: boolean;
 }
+export interface NearbyPairRequest {
+  id: string;
+  verify_code: string;
+  client_label: string;
+  platform: string;
+  source_ip: string;
+  scopes: DeviceScope[];
+  persistent: boolean;
+  created_at: number;
+  expires_at: number;
+}
 
 export const errText = (e: unknown) =>
   isUnconfirmed(e) ? "连接中断，结果待确认，请核对后再操作" : e instanceof Error ? e.message : String(e);
@@ -331,6 +342,16 @@ export function createApiClient(options: ClientOptions) {
     accessCode: () => req<DeviceAccessCodeInfo>("GET", "/api/env/access-code"),
     updateAccessCode: (patch: AccessCodePatch) => req<DeviceAccessCodeInfo>("POST", "/api/env/access-code", patch),
     discoverNearby: () => req<DiscoveryResult>("GET", "/api/env/discover"),
+    pairRequests: () => req<{ requests: NearbyPairRequest[] }>("GET", "/api/env/pair-requests"),
+    decidePairRequest: (
+      requestId: string,
+      body: { action: "approve" | "deny"; scopes?: DeviceScope[]; persistent?: boolean },
+    ) =>
+      req<{ id: string; status: "approved" | "denied"; session_id?: string; scopes?: DeviceScope[]; temporary?: boolean }>(
+        "POST",
+        `/api/env/pair-requests/${enc(requestId)}/decision`,
+        body,
+      ),
     resolveDeviceCode: (deviceCode: string, password: string) =>
       req<ResolvedDeviceCode>("POST", "/api/account/device-code/resolve", { device_code: deviceCode, password }),
     sshTunnels: () => req<{ tunnels: SshTunnelInfo[] }>("GET", "/api/ssh-tunnels"),

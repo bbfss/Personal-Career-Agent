@@ -402,6 +402,7 @@ export interface AssistantMessage {
 
 export type ServerEvent =
   | { type: "account.changed" | "account.revoked" | "fleet.changed"; contact_id?: never }
+  | { type: "pair_request"; action?: "created" | "resolved"; request_id?: string; contact_id?: never }
   | { type: "enroll.pin_rejected"; request_id: string; attempts_left: number; contact_id?: never }
   | { type: "assistant.step"; request_id: string; text: string; contact_id?: never }
   | {

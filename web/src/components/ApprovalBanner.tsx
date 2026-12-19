@@ -1,9 +1,10 @@
-import { Check, ChevronLeft, ChevronRight, Copy, Monitor, ShieldCheck, Smartphone } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Laptop, Monitor, Server, ShieldCheck, Smartphone, Wifi } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   approveEnrollRequest,
   denyEnrollRequest,
+  errText,
   isControlOnly,
   isMock,
   issueEnrollChallenge,
@@ -11,6 +12,9 @@ import {
   platform,
   resumeEnrollPinChallenge,
   useAccount,
+  useConnections,
+  type DeviceConn,
+  type NearbyPairRequest,
 } from "../core";
 import type { CloudScope, EnrollRequest } from "../core/cp-types";
 import { cx, href, Modal, Spinner, toast } from "../ui";
@@ -566,11 +570,13 @@ export default function ApprovalBanner() {
     );
   };
 
-  if (!current && !waiting && !open) return null;
+  const nearbyPopup = <NearbyPairApprovalPopup offsetTop={Boolean(current && expanded)} />;
+  if (!current && !waiting && !open) return nearbyPopup;
   const place = current ? placeText(current.location) : "";
   const title = lostPin ? "验证码已失效" : activePin ? "登录验证码" : "新设备请求登录";
   return (
     <>
+      {nearbyPopup}
       {createPortal(
         current && expanded ? (
           <div
@@ -659,13 +665,13 @@ export default function ApprovalBanner() {
               </>
             ) : (
               <>
-                <div className="seg mt-2.5" role="group" aria-label="权限">
+                <div className="seg mt-2.5 flex w-full" role="group" aria-label="权限">
                   {(["operate", "read"] as const).map((s) => (
                     <button
                       key={s}
                       type="button"
                       aria-pressed={scope === s}
-                      className={cx("seg-item flex-1", scope === s && "seg-on")}
+                      className={cx("seg-item flex-1 justify-center whitespace-nowrap", scope === s && "seg-on")}
                       onClick={() => setScope(s)}
                     >
                       {s === "operate" ? "可操作" : "只读"}
@@ -708,5 +714,231 @@ export default function ApprovalBanner() {
       )}
       <ApprovalModal request={open} onClose={() => setOpen(null)} />
     </>
+  );
+}
+
+// ---------------------------------------------------------------- 附近设备免密连接弹窗审批（AirDrop / 微信确认风格）
+
+interface PendingNearbyItem {
+  conn: DeviceConn;
+  req: NearbyPairRequest;
+}
+
+function nearbyIcon(plat: string) {
+  const p = plat.toLowerCase();
+  if (p === "mac") return <Laptop />;
+  if (p === "linux") return <Server />;
+  if (p === "ios" || p === "android") return <Smartphone />;
+  return <Monitor />;
+}
+
+/** 监听在线可操作服务端的 `pair_request` SSE 事件，在宿主机界面右上角自动弹出免密确认卡 */
+function NearbyPairApprovalPopup({ offsetTop }: { offsetTop: boolean }) {
+  const conns = useConnections();
+  const targets = conns.filter((c) => c.enabled && !c.isRemoteOnly && c.status.phase === "online" && c.scopes.includes("operate"));
+  const sig = targets.map((c) => `${c.key}:${c.generation}`).join("|");
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
+
+  const [byConn, setByConn] = useState<Record<string, NearbyPairRequest[]>>({});
+  const [index, setIndex] = useState(0);
+  const [scope, setScope] = useState<"operate" | "read">("operate");
+  const [persistent, setPersistent] = useState(false);
+  const [busy, setBusy] = useState<"" | "approve" | "deny">("");
+  const [error, setError] = useState("");
+  const notifiedRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    let stopped = false;
+    const activeTargets = targetsRef.current;
+    const activeKeys = new Set(activeTargets.map((c) => c.key));
+    setByConn((prev) => {
+      const next: Record<string, NearbyPairRequest[]> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeKeys.has(k)) next[k] = v;
+      }
+      return next;
+    });
+
+    const loadOne = async (c: DeviceConn) => {
+      try {
+        const res = await c.client.pairRequests();
+        if (stopped) return;
+        const rows = res.requests ?? [];
+        setByConn((prev) => ({ ...prev, [c.key]: rows }));
+        for (const r of rows) {
+          const nid = `${c.key}:${r.id}`;
+          if (!notifiedRef.current.has(nid)) {
+            notifiedRef.current.add(nid);
+            if (!platform().isForeground()) {
+              platform().notify?.({
+                title: "附近设备请求连接",
+                body: `${r.client_label} 请求连接本机（核对码 ${r.verify_code}）`,
+              });
+            }
+          }
+        }
+      } catch {
+        // 旧版后端未实现 /api/env/pair-requests 或瞬时断网时静默忽略
+      }
+    };
+
+    const offs: (() => void)[] = [];
+    for (const c of activeTargets) {
+      void loadOne(c);
+      offs.push(
+        c.events.onEvent((e) => {
+          if (e.type === "pair_request") void loadOne(c);
+        }),
+        c.events.onReconnect(() => void loadOne(c)),
+      );
+    }
+    return () => {
+      stopped = true;
+      offs.forEach((off) => off());
+    };
+  }, [sig]);
+
+  const items: PendingNearbyItem[] = [];
+  for (const c of targets) {
+    for (const req of byConn[c.key] ?? []) {
+      items.push({ conn: c, req });
+    }
+  }
+  const safeIndex = items.length ? Math.min(index, items.length - 1) : 0;
+  const active = items[safeIndex] ?? null;
+  const left = useSecondsLeft(active?.req.expires_at);
+
+  useEffect(() => {
+    if (!active) return;
+    setScope(active.req.scopes.includes("operate") ? "operate" : "read");
+    setPersistent(active.req.persistent);
+    setError("");
+  }, [active?.conn.key, active?.req.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 倒计时归零时自动移出已过期请求
+  useEffect(() => {
+    if (!active || left > 0) return;
+    const { conn, req } = active;
+    setByConn((prev) => ({
+      ...prev,
+      [conn.key]: (prev[conn.key] ?? []).filter((r) => r.id !== req.id),
+    }));
+  }, [active, left]);
+
+  if (!active || left <= 0 || typeof document === "undefined") return null;
+
+  const { conn, req } = active;
+  const decide = async (action: "approve" | "deny") => {
+    if (busy) return;
+    setBusy(action);
+    setError("");
+    try {
+      await conn.client.decidePairRequest(req.id, {
+        action,
+        ...(action === "approve" ? { scopes: scope === "operate" ? ["read", "operate"] : ["read"], persistent } : {}),
+      });
+      setByConn((prev) => ({
+        ...prev,
+        [conn.key]: (prev[conn.key] ?? []).filter((r) => r.id !== req.id),
+      }));
+      toast(
+        action === "approve"
+          ? `已允许 ${req.client_label} 连接${persistent ? "" : "（24 小时临时权限）"}`
+          : `已拒绝 ${req.client_label} 的连接请求`,
+        "ok",
+      );
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const subtitle = [
+    req.platform && req.platform !== "unknown" ? platformText(req.platform) : "",
+    req.source_ip && req.source_ip !== "unknown" ? `来自 ${req.source_ip}` : "",
+    `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 后失效`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby="nearby-pair-pop-title"
+      style={offsetTop ? { top: "252px" } : undefined}
+      className="corner-pop corner-pop-in glass-pop w-[min(340px,calc(100vw-24px))] rounded-xl p-3.5"
+    >
+      <div className="flex items-center gap-2">
+        <Wifi className="h-4 w-4 shrink-0 text-primary" aria-hidden />
+        <h2 id="nearby-pair-pop-title" className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+          附近设备请求连接
+        </h2>
+        {items.length > 1 && (
+          <div className="flex shrink-0 items-center text-2xs tabular-nums text-muted">
+            <button type="button" className="icon-btn h-6 w-6" aria-label="上一台" disabled={safeIndex === 0} onClick={() => setIndex(safeIndex - 1)}>
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <span>{safeIndex + 1} / {items.length}</span>
+            <button type="button" className="icon-btn h-6 w-6" aria-label="下一台" disabled={safeIndex === items.length - 1} onClick={() => setIndex(safeIndex + 1)}>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="mt-2.5 flex items-center gap-3 [&>svg]:h-5 [&>svg]:w-5 [&>svg]:shrink-0 [&>svg]:text-muted">
+        {nearbyIcon(req.platform)}
+        <div className="min-w-0">
+          <p className="truncate text-[13px] font-medium text-fg">
+            {req.client_label}
+            {!conn.isLocal && <span className="ml-1.5 text-2xs font-normal text-muted">→ {conn.name}</span>}
+          </p>
+          <p className="truncate text-2xs text-muted">{subtitle}</p>
+        </div>
+      </div>
+
+      <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-sunken px-3 py-2">
+        <span className="text-2xs text-muted">核对码（与对方屏幕一致）</span>
+        <span className="font-mono text-lg font-semibold tracking-[0.22em] tabular-nums text-fg">{req.verify_code}</span>
+      </div>
+
+      <div className="seg mt-2.5 flex w-full" role="group" aria-label="授予权限">
+        {(["operate", "read"] as const).map((s) => (
+          <button
+            key={s}
+            type="button"
+            aria-pressed={scope === s}
+            className={cx("seg-item flex-1 justify-center whitespace-nowrap", scope === s && "seg-on")}
+            onClick={() => setScope(s)}
+          >
+            {s === "operate" ? "可操作" : "只读"}
+          </button>
+        ))}
+      </div>
+
+      <label className="check-row mt-2.5 text-2xs text-muted">
+        <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
+        长期信任此设备（不勾选则 24 小时后自动失效）
+      </label>
+
+      {error && (
+        <p role="alert" className="mt-2 text-2xs text-danger">
+          {error}
+        </p>
+      )}
+
+      <div className="mt-3 flex justify-end gap-1.5">
+        <button type="button" className="btn-ghost h-8 px-3 text-xs" disabled={!!busy} onClick={() => void decide("deny")}>
+          {busy === "deny" ? <Spinner /> : "拒绝"}
+        </button>
+        <button type="button" className="btn-primary h-8 px-3.5 text-xs" disabled={!!busy} onClick={() => void decide("approve")}>
+          {busy === "approve" ? <Spinner /> : "允许连接"}
+        </button>
+      </div>
+    </div>,
+    document.body,
   );
 }
