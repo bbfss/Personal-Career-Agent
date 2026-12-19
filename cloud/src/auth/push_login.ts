@@ -1,13 +1,33 @@
 import { decode, hash, proof, proofBytes, random, utf8 } from '../jwt'
-import { binary, fail, kind, notify, required, type App } from './context'
+import { binary, fail, kind, notify, required, type App, type Ctx } from './context'
 import { issue } from './sessions'
 import { fingerprint } from '../directory/devices'
-import { activeFleetState, fleetHead, locationOf } from '../fleet/routes'
+import { activeFleetState, fleetHead, locationOf, type ActiveMember } from '../fleet/routes'
 
 function normalizeEmail(input: unknown) {
   const email = required(input).trim().toLowerCase()
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('INVALID_EMAIL')
   return email
+}
+
+async function countOnlineApprovers(
+  c: Ctx,
+  accountId: string,
+  members: Map<string, ActiveMember>,
+): Promise<number | null> {
+  const lookup = c.get('deps').onlineEndpoints
+  if (!lookup) return null
+  try {
+    const online = await lookup(accountId)
+    let count = 0
+    for (const m of members.values()) {
+      if (!m.scopes.includes('operate') || m.targets !== '*') continue
+      if (online.has(await fingerprint(m.public_key))) count++
+    }
+    return count
+  } catch {
+    return null
+  }
 }
 
 interface PushRequestRow {
@@ -26,6 +46,7 @@ interface PushRequestRow {
   response_proof_json: string | null
   status: string
   expires_at: number
+  updated_at: number
   poll_token_hash: string | null
   join_mac: string | null
   auto_eligible: number
@@ -38,10 +59,12 @@ interface PushRequestRow {
  * 1. 未登录新设备输入邮箱发起请求 -> 向账号下在线已登录设备推送右上角审批弹窗；
  * 2. 已登录设备点击「批准」生成 6 位码（challenge_mode = pin6）；
  * 3. 新设备输入 6 位码提交 Ed25519 签名证明（/respond）；
- * 4. 已登录设备验签通过并签发 op="add" 写入信任链后，新设备凭 poll_token + Ed25519 签名换取会话（/claim），一步完成登录与入组。
+ * 4. 已登录设备验签通过并签发 op="add" 写入信任链后，新设备凭 poll_token + Ed25519 签名换取会话（/claim），一步完成登录与入组；
+ * 5. 新设备中途点击返回或关闭页面时，通过 /cancel 主动撤销待批申请，立即消掉已登录设备上的弹窗。
  */
 export function pushLoginRoutes(app: App) {
   app.post('/api/auth/push/start', async (c) => {
+    if (!c.env.EMAIL_IP_LIMIT) fail('PROVIDER_DISABLED', 503)
     const b = await c.req.json(),
       now = c.get('now'),
       db = c.get('db')
@@ -54,10 +77,8 @@ export function pushLoginRoutes(app: App) {
     if (!name || !platform) fail('INVALID_REQUEST')
 
     const ip = c.req.header('CF-Connecting-IP') ?? 'unknown'
-    if (c.env.EMAIL_IP_LIMIT) {
-      const rl = await c.env.EMAIL_IP_LIMIT.limit({ key: 'push-start:' + ip })
-      if (!rl.success) fail('RATE_LIMIT', 429)
-    }
+    const rl = await c.env.EMAIL_IP_LIMIT.limit({ key: 'push-start:' + ip })
+    if (!rl.success) fail('RATE_LIMIT', 429)
 
     const [acct] = await db.rows<{ id: string }>(
       `SELECT a.id FROM accounts a
@@ -90,7 +111,7 @@ export function pushLoginRoutes(app: App) {
 
     const [recent] = await db.rows<{ cnt: number }>(
       `SELECT COUNT(*) AS cnt FROM enroll_requests
-       WHERE account_id=? AND poll_token_hash IS NOT NULL AND join_mac IS NULL AND created_at>?`,
+       WHERE account_id=? AND poll_token_hash IS NOT NULL AND join_mac IS NULL AND status!='denied' AND created_at>?`,
       acct.id,
       now - 600,
     )
@@ -146,12 +167,15 @@ export function pushLoginRoutes(app: App) {
       head_hash,
     })
 
+    const approversOnline = await countOnlineApprovers(c, acct.id, members)
+
     return c.json({
       request_id: id,
       poll_token: pollToken,
       expires_at: now + 300,
       head_seq,
       head_hash,
+      approvers_online: approversOnline,
     })
   })
 
@@ -168,6 +192,11 @@ export function pushLoginRoutes(app: App) {
     )
     if (!row) fail('INVALID_PUSH_SESSION', 404)
     const effectiveStatus = row.status === 'pending' && row.expires_at <= now ? 'expired' : row.status
+    let approversOnline: number | null = null
+    if (effectiveStatus === 'pending' && !row.challenge_nonce) {
+      const { members } = await activeFleetState(c, row.account_id)
+      approversOnline = await countOnlineApprovers(c, row.account_id, members)
+    }
     return c.json({
       status: effectiveStatus,
       expires_at: row.expires_at,
@@ -178,7 +207,33 @@ export function pushLoginRoutes(app: App) {
       approver_public_key: row.approver_public_key,
       verify_attempts: row.verify_attempts ?? 0,
       response_pending: row.response_proof_json !== null,
+      approvers_online: approversOnline,
     })
+  })
+
+  app.post('/api/auth/push/cancel', async (c) => {
+    const b = await c.req.json(),
+      now = c.get('now'),
+      db = c.get('db')
+    const id = required(b.request_id)
+    const pollHash = await hash(required(b.poll_token))
+    const [row] = await db.rows<{ account_id: string }>(
+      `UPDATE enroll_requests SET status='expired',updated_at=?
+       WHERE id=? AND poll_token_hash=? AND join_mac IS NULL AND auto_eligible=0 AND status='pending'
+       RETURNING account_id`,
+      now,
+      id,
+      pollHash,
+    )
+    if (row) {
+      await notify(c, row.account_id, {
+        type: 'fleet.enroll_resolved',
+        t: 'fleet.enroll_resolved',
+        request_id: id,
+        status: 'cancelled',
+      })
+    }
+    return c.json({ ok: true, cancelled: !!row })
   })
 
   app.post('/api/auth/push/respond', async (c) => {
@@ -266,7 +321,9 @@ export function pushLoginRoutes(app: App) {
     )
     if (!row) fail('UNAUTHORIZED', 401)
     if (!(await proof(row.public_key, b.sig, 'pca-push-claim-v1:' + id))) fail('UNAUTHORIZED', 401)
-    if (row.claimed_at !== null || row.expires_at <= now) fail('expired_token')
+    // 临近 5 分钟才批准时，允许在批准后 120 秒内完成认领
+    const claimDeadline = row.status === 'approved' ? Math.max(row.expires_at, row.updated_at + 120) : row.expires_at
+    if (row.claimed_at !== null || claimDeadline <= now) fail('expired_token')
     if (row.status === 'denied') fail('access_denied', 403)
     if (row.status === 'pending') fail('authorization_pending')
     if (row.status !== 'approved') fail('expired_token')
@@ -275,14 +332,14 @@ export function pushLoginRoutes(app: App) {
     if (!members.has(row.public_key)) fail('access_denied', 403)
 
     const claimed = await db.run(
-      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL AND expires_at>?",
+      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL",
       now,
       id,
-      now,
     )
     if (!claimed) fail('expired_token')
 
     const sessionKind = row.kind === 'device' ? 'desktop' : 'web'
+    // 远程批准登录签发的会话 reauth_at=0，敏感账号修改（如绑定/解绑登录方式）仍需重新认证
     const result = await issue(
       c,
       row.account_id,
@@ -290,6 +347,7 @@ export function pushLoginRoutes(app: App) {
       row.name,
       row.device_id,
       await fingerprint(row.public_key),
+      0,
     )
     return c.json({
       ok: true,

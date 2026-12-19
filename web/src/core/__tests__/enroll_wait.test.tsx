@@ -29,7 +29,6 @@ const accountState = {
   session: "ok" as const,
   revoked: false,
   desktopDownloadUrl: null,
-  requireApproval: true,
   pinRejected: null as { requestId: string; attemptsLeft: number; seq: number } | null,
   account: { id: "acct-1", display_name: "Demo", contact_email: "demo@example.com" },
   identities: [],
@@ -121,7 +120,7 @@ describe("enrollment request selection", () => {
     const now = nowSec();
     const r1 = makeReq("r1", { created_at: now - 30 });
     const r2 = makeReq("r2", { created_at: now - 5 });
-    const list = selectIncomingEnrollRequests([r1, r2], [], true, "pk-approver", "head-1", now);
+    const list = selectIncomingEnrollRequests([r1, r2], [], "pk-approver", "head-1", now);
     expect(list.map((r) => r.id)).toEqual(["r2"]);
 
     const r1Challenged = makeReq("r1", {
@@ -130,7 +129,7 @@ describe("enrollment request selection", () => {
       challenge_mode: "pin6",
       approver_public_key: "pk-approver",
     });
-    const listChallenged = selectIncomingEnrollRequests([r1Challenged, r2], [], true, "pk-approver", "head-1", now);
+    const listChallenged = selectIncomingEnrollRequests([r1Challenged, r2], [], "pk-approver", "head-1", now);
     expect(listChallenged.map((r) => r.id)).toEqual(["r1"]);
   });
 });

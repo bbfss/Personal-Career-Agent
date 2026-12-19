@@ -76,15 +76,15 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
     (!!latest.challenge_nonce && latest.challenge_mode === "qr");
   const member = state.members.some((m) => m.public_key === request.public_key);
   const pending = state.requests.some((r) => r.id === request.id);
-  const policyTurnedOff = !state.requireApproval && latest.auto_eligible !== false;
+  const autoApprovedOnly = latest.auto_eligible === true;
   const headChanged = latest.head_hash !== state.fleetHead.hash;
   useEffect(() => {
     if (member && step === 3) {
       rememberLabel(request.public_key, request.name);
       toast(`已批准 ${request.name}`, "ok");
     }
-    if (member || !pending || policyTurnedOff || headChanged) onClose();
-  }, [member, pending, policyTurnedOff, headChanged, step, request, onClose]);
+    if (member || !pending || autoApprovedOnly || headChanged) onClose();
+  }, [member, pending, autoApprovedOnly, headChanged, step, request, onClose]);
   useEffect(() => {
     if (!latest.challenge_nonce || latest.approver_public_key !== self || latest.challenge_mode !== "pin6")
       return;
@@ -349,6 +349,7 @@ export default function ApprovalBanner() {
   const [error, setError] = useState("");
   const card = useRef<HTMLDivElement>(null);
   const prevIdsRef = useRef<Set<string>>(new Set());
+  const prevTitleRef = useRef<string | null>(null);
   const trackedApprovalsRef = useRef<Map<string, { public_key: string; name: string }>>(new Map());
   const list = st.incoming;
   const i = Math.min(index, Math.max(0, list.length - 1));
@@ -363,15 +364,55 @@ export default function ApprovalBanner() {
   const expanded = !open && list.some((r) => !snoozed.has(r.id));
   const waiting = st.phase === "waiting" && !isControlOnly() && !/^#\/account(?:\/|$)/.test(location.hash);
 
-  // 新请求到达时自动切到最新到达的未延后请求
+  // 新请求到达时自动切到最新到达的未延后请求；后台标签页 / 最小化窗口时发出系统通知
   useEffect(() => {
     const prev = prevIdsRef.current;
-    const newlyArrivedIdx = list.findIndex((r) => !prev.has(r.id));
-    if (newlyArrivedIdx >= 0 && prev.size > 0) {
-      setIndex(newlyArrivedIdx);
+    const newlyArrived = list.filter((r) => !prev.has(r.id));
+    if (newlyArrived.length > 0 && prev.size > 0) {
+      const idx = list.findIndex((r) => r.id === newlyArrived[0].id);
+      if (idx >= 0) setIndex(idx);
+    }
+    if (
+      newlyArrived.length > 0 &&
+      typeof document !== "undefined" &&
+      document.hidden &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      const newest = newlyArrived[0];
+      try {
+        const note = new Notification("新设备请求登录", {
+          body: `${newest.name}（${platformText(newest.platform)}）请求登录账号`,
+          tag: `pca-enroll-${newest.id}`,
+        });
+        note.onclick = () => {
+          window.focus();
+          note.close();
+        };
+      } catch {
+        /* ignore notification errors in restricted contexts */
+      }
     }
     prevIdsRef.current = new Set(list.map((r) => r.id));
   }, [list]);
+
+  // 有待批准新设备时在标签页标题显示数量提示，处理完毕后还原原标题
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (list.length > 0) {
+      if (prevTitleRef.current === null) prevTitleRef.current = document.title;
+      document.title = `(${list.length}) 新设备请求登录 · ${prevTitleRef.current}`;
+    } else if (prevTitleRef.current !== null) {
+      document.title = prevTitleRef.current;
+      prevTitleRef.current = null;
+    }
+    return () => {
+      if (prevTitleRef.current !== null) {
+        document.title = prevTitleRef.current;
+        prevTitleRef.current = null;
+      }
+    };
+  }, [list.length]);
 
   // 切换请求时清空旧错误提示
   useEffect(() => {
@@ -477,6 +518,9 @@ export default function ApprovalBanner() {
       const result = await issueEnrollPinChallenge(current.id, scopes);
       trackedApprovalsRef.current.set(current.id, { public_key: current.public_key, name: current.name });
       setPins((prev) => ({ ...prev, [current.id]: { pin: result.pin, scopes } }));
+      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission().catch(() => {});
+      }
     } catch (e) {
       setError(accountError(e));
     } finally {
@@ -582,6 +626,7 @@ export default function ApprovalBanner() {
                     {copiedId === current.id ? "已复制" : "复制"}
                   </button>
                 </div>
+                <p className="mt-1.5 text-2xs text-muted">仅在本人新设备输入，勿告知他人</p>
                 <p role="status" className="mt-2 flex items-center gap-1.5 text-2xs text-muted">
                   {left ? (
                     <>

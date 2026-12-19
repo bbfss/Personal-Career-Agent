@@ -18,7 +18,7 @@ const enroll: { phase: string; incoming: EnrollRequest[]; members: { public_key:
   members: [],
   requests: [],
 };
-const account = () => ({ requests: enroll.incoming, members: enroll.members, requireApproval: true, fleetHead: { hash: "h", seq: 1 } });
+const account = () => ({ requests: enroll.incoming, members: enroll.members, fleetHead: { hash: "h", seq: 1 } });
 
 vi.mock("../index", async (importOriginal) => ({
   ...(await importOriginal<object>()),

@@ -19,6 +19,7 @@ const startPushLogin = vi.fn(
     expires_at: Math.floor(Date.now() / 1000) + 300,
     head_seq: 1,
     head_hash: "head-hash-1",
+    approvers_online: 1,
   }),
 );
 const pollPushLogin = vi.fn(
@@ -32,8 +33,10 @@ const pollPushLogin = vi.fn(
     approver_public_key: null,
     verify_attempts: 0,
     response_pending: false,
+    approvers_online: 1,
   }),
 );
+const cancelPushLogin = vi.fn(async (_sess: unknown, _opts?: unknown) => {});
 const respondPushLogin = vi.fn(async (_sess: unknown, _pin: string, _status: unknown) => ({ ok: true, attempt: 1 }));
 const claimPushLogin = vi.fn(async (_sess: unknown) => ({}));
 const loadProviders = vi.fn(async () => ({
@@ -57,6 +60,7 @@ vi.mock("../index", async (importOriginal) => ({
   startOAuthLogin: (id: string, intent: string) => startOAuthLogin(id, intent),
   startPushLogin: (email: string, name?: string) => startPushLogin(email, name),
   pollPushLogin: (id: string, tok: string) => pollPushLogin(id, tok),
+  cancelPushLogin: (sess: unknown, opts?: unknown) => (opts === undefined ? cancelPushLogin(sess) : cancelPushLogin(sess, opts)),
   respondPushLogin: (sess: unknown, pin: string, status: unknown) => respondPushLogin(sess, pin, status),
   claimPushLogin: (sess: unknown) => claimPushLogin(sess),
   isControlOnly: () => true,
@@ -90,6 +94,7 @@ const buttonByText = (text: string) =>
 
 beforeEach(() => {
   vi.useFakeTimers();
+  sessionStorage.clear();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -98,6 +103,7 @@ beforeEach(() => {
   startOAuthLogin.mockClear();
   startPushLogin.mockClear();
   pollPushLogin.mockClear();
+  cancelPushLogin.mockClear();
   respondPushLogin.mockClear();
   claimPushLogin.mockClear();
 });
@@ -105,6 +111,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   document.body.innerHTML = "";
+  sessionStorage.clear();
   vi.useRealTimers();
 });
 
@@ -114,10 +121,10 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     expect(document.querySelector('input[placeholder="邮箱地址"]')).not.toBeNull();
     expect(buttonByText("继续")).toBeTruthy();
     expect(buttonByText("使用 Google 继续")).toBeTruthy();
-    expect(buttonByText("使用已登录设备批准")).toBeTruthy();
+    expect(buttonByText("使用其他设备确认登录")).toBeTruthy();
   });
 
-  it("supports Method 1 (Email OTP) and lets user switch directly to Method 3 with the same email", async () => {
+  it("supports Method 1 (Email OTP), pasting spaced codes without truncation, and returning via unified back button", async () => {
     await render();
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "user@example.com");
@@ -127,13 +134,17 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     expect(sendEmailOtp).toHaveBeenCalledWith("user@example.com", "login");
     const otpInput = document.querySelector<HTMLInputElement>('input[placeholder="00000000"]')!;
     expect(otpInput).not.toBeNull();
+    expect(otpInput.getAttribute("maxlength")).toBeNull();
 
-    // User can switch straight to remote device approval without retyping email
+    // Pasting spaced 8-digit code must keep all 8 digits
+    await setInput(otpInput, "1234 5678");
+    expect(verifyEmailOtp).toHaveBeenCalledWith("user@example.com", "ch-1", "12345678");
+
+    // Clicking unified back returns to entry screen
     await act(async () => {
-      buttonByText("改用已登录设备批准").click();
+      buttonByText("返回").click();
     });
-    expect(startPushLogin).toHaveBeenCalledWith("user@example.com", expect.any(String));
-    expect(document.querySelector('input[aria-label="6 位验证码"]')).not.toBeNull();
+    expect(document.querySelector('input[placeholder="邮箱地址"]')).not.toBeNull();
   });
 
   it("supports Method 2 (Third-party OAuth quick login)", async () => {
@@ -144,7 +155,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     expect(startOAuthLogin).toHaveBeenCalledWith("google", "login");
   });
 
-  it("supports Method 3 (Remote device push approval): starts push, enters 6-digit code, and auto-claims session on approval", async () => {
+  it("supports Method 3 (Remote device push approval): autoComplete=off, pastes spaced 6-digit code, and auto-claims session", async () => {
     pollPushLogin
       .mockResolvedValueOnce({
         status: "pending",
@@ -156,6 +167,7 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
         approver_public_key: "pk-approver",
         verify_attempts: 0,
         response_pending: false,
+        approvers_online: 1,
       })
       .mockResolvedValueOnce({
         status: "approved",
@@ -167,21 +179,24 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
         approver_public_key: "pk-approver",
         verify_attempts: 1,
         response_pending: false,
+        approvers_online: 1,
       });
 
     await render();
     const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
     await setInput(emailInput, "owner@example.com");
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
 
     expect(startPushLogin).toHaveBeenCalledWith("owner@example.com", expect.any(String));
     const pinInput = document.querySelector<HTMLInputElement>('input[aria-label="6 位验证码"]')!;
     expect(pinInput).not.toBeNull();
-    expect(document.body.textContent).toContain("等待已登录设备批准");
+    expect(pinInput.getAttribute("autocomplete")).toBe("off");
+    expect(pinInput.getAttribute("maxlength")).toBeNull();
 
-    await setInput(pinInput, "482916");
+    // Paste formatted code "482 916" with space
+    await setInput(pinInput, "482 916");
     expect(respondPushLogin).toHaveBeenCalledWith(
       expect.objectContaining({ request_id: "push-req-1", poll_token: "tok-1" }),
       "482916",
@@ -192,10 +207,94 @@ describe("ChatGPT-style unified 3-method LoginForm", () => {
     );
   });
 
+  it("cancels pending push request when clicking back or browser back (popstate)", async () => {
+    await render();
+    const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
+    await setInput(emailInput, "owner@example.com");
+    await act(async () => {
+      buttonByText("使用其他设备确认登录").click();
+    });
+    expect(document.querySelector('input[aria-label="6 位验证码"]')).not.toBeNull();
+
+    await act(async () => {
+      buttonByText("返回").click();
+    });
+    expect(cancelPushLogin).toHaveBeenCalledWith(
+      expect.objectContaining({ request_id: "push-req-1", poll_token: "tok-1" }),
+    );
+    expect(document.querySelector('input[placeholder="邮箱地址"]')).not.toBeNull();
+
+    // Also cancels on browser/mobile swipe back (popstate)
+    cancelPushLogin.mockClear();
+    await act(async () => {
+      buttonByText("使用其他设备确认登录").click();
+    });
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(cancelPushLogin).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('input[placeholder="邮箱地址"]')).not.toBeNull();
+  });
+
+  it("immediately warns and offers Email OTP fallback when approvers_online === 0", async () => {
+    startPushLogin.mockResolvedValueOnce({
+      request_id: "push-offline-1",
+      poll_token: "tok-off",
+      expires_at: Math.floor(Date.now() / 1000) + 300,
+      head_seq: 1,
+      head_hash: "head-hash-1",
+      approvers_online: 0,
+    });
+    await render();
+    const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
+    await setInput(emailInput, "owner@example.com");
+    await act(async () => {
+      buttonByText("使用其他设备确认登录").click();
+    });
+    expect(document.body.textContent).toContain("当前没有在线的已登录设备");
+    await act(async () => {
+      buttonByText("改用邮箱验证码").click();
+    });
+    expect(cancelPushLogin).toHaveBeenCalledWith(expect.objectContaining({ request_id: "push-offline-1" }));
+    expect(sendEmailOtp).toHaveBeenCalledWith("owner@example.com", "login");
+  });
+
+  it("offers a retry button when approved push login fails to claim instead of spinning forever", async () => {
+    pollPushLogin.mockResolvedValueOnce({
+      status: "approved",
+      expires_at: Math.floor(Date.now() / 1000) + 300,
+      head_seq: 1,
+      head_hash: "head-hash-1",
+      challenge_nonce: "nonce-123",
+      challenge_mode: "pin6",
+      approver_public_key: "pk-approver",
+      verify_attempts: 1,
+      response_pending: false,
+      approvers_online: 1,
+    });
+    claimPushLogin.mockRejectedValueOnce(new Error("network error")).mockResolvedValueOnce({});
+
+    await render();
+    const emailInput = document.querySelector<HTMLInputElement>('input[placeholder="邮箱地址"]')!;
+    await setInput(emailInput, "owner@example.com");
+    await act(async () => {
+      buttonByText("使用其他设备确认登录").click();
+    });
+    await act(async () => {
+      buttonByText("刷新").click();
+    });
+    const retryBtn = buttonByText("重试登录");
+    expect(retryBtn).toBeTruthy();
+    await act(async () => {
+      retryBtn.click();
+    });
+    expect(claimPushLogin).toHaveBeenCalledTimes(2);
+  });
+
   it("prompts for email when clicking remote device approval with empty email field", async () => {
     await render();
     await act(async () => {
-      buttonByText("使用已登录设备批准").click();
+      buttonByText("使用其他设备确认登录").click();
     });
     expect(startPushLogin).not.toHaveBeenCalled();
     const pushEmailInput = document.querySelector<HTMLInputElement>('input[placeholder="已登录该账号的邮箱地址"]')!;

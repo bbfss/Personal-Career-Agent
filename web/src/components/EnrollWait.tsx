@@ -51,7 +51,7 @@ const ERRORS: Record<string, string> = {
   PROVIDER_DISABLED: "该登录方式暂不可用",
   INVALID_STATE: "登录已超时，请重新发起",
   INVALID_PROVIDER_RESPONSE: "第三方登录失败，请重试",
-  REQUEST_UNAVAILABLE: "请求已失效，请让新设备重新登录",
+  REQUEST_UNAVAILABLE: "请求已失效，请重新发起",
   INVALID_ENROLL_TOKEN: "接入命令已失效，请重新生成",
   UNAUTHORIZED: "登录已失效，请重新登录",
   "Enrollment confirmation mismatch": "确认码不一致，请核对新设备屏幕上的码",
@@ -69,6 +69,12 @@ const ERRORS: Record<string, string> = {
   DEVICE_ALREADY_ENROLLED: "此设备已在该账号中，请改用邮箱验证码或第三方登录",
   INVALID_PUSH_SESSION: "登录请求已失效，请重新发起",
   TOO_MANY_ATTEMPTS: "验证码错误次数过多，请重新发起",
+  ATTEMPT_MISMATCH: "验证状态已更新，请重新输入验证码",
+  RESPONSE_PENDING: "正在验证上一条提交，请稍候",
+  INVALID_SIGNATURE: "设备签名校验失败，请重新发起",
+  authorization_pending: "等待已登录设备完成批准",
+  "No trusted enrollment challenge": "已登录设备尚未生成验证码，请先在已登录设备上点击「批准」",
+  "Invalid PIN": "请输入 6 位数字验证码",
   access_denied: "登录请求已被已登录设备拒绝",
   expired_token: "登录请求已过期，请重新发起",
 };
@@ -182,7 +188,6 @@ export function selectOwnEnrollRequest(
 export function selectIncomingEnrollRequests(
   requests: readonly EnrollRequest[],
   members: readonly { public_key: string }[],
-  requireApproval: boolean,
   self: string | null,
   headHash: string,
   now = Date.now() / 1000,
@@ -192,7 +197,7 @@ export function selectIncomingEnrollRequests(
       r.status === "pending" &&
       !r.join_mac &&
       r.head_hash === headHash &&
-      (requireApproval || r.auto_eligible === false) &&
+      r.auto_eligible === false &&
       (!r.approver_public_key || r.approver_public_key === self) &&
       !members.some((m) => m.public_key === r.public_key) &&
       r.expires_at > now,
@@ -218,7 +223,7 @@ export function useEnrollState() {
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
   const canApprove = !!member?.scopes.includes("operate");
   const incoming = canApprove && member?.targets === "*"
-    ? selectIncomingEnrollRequests(s.requests, s.members, s.requireApproval, self, s.fleetHead.hash, now)
+    ? selectIncomingEnrollRequests(s.requests, s.members, self, s.fleetHead.hash, now)
     : [];
   return { ...s, self, selfError, member, own, phase, canApprove, incoming };
 }
@@ -303,7 +308,14 @@ export function useEnrollDriver(st: ReturnType<typeof useEnrollState>): string |
   useEffect(() => {
     if (st.phase !== "waiting") return;
     const t = setInterval(() => void refreshDirectory({ followUp: false }).catch(() => {}), 4000);
-    return () => clearInterval(t);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshDirectory({ followUp: false }).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [st.phase]);
   const prev = useRef(st.phase);
   useEffect(() => {
@@ -392,8 +404,15 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
   const [refreshing, setRefreshing] = useState(false);
   const [slow, setSlow] = useState(false);
   const [legacyConfirm, setLegacyConfirm] = useState<{ qrUri: string; code: string } | null>(null);
-  const needsManual = st.requireApproval || own?.auto_eligible === false;
+  const [nowSec, setNowSec] = useState(() => Date.now() / 1000);
+  const pinInputRef = useRef<HTMLInputElement>(null);
+  const needsManual = own?.auto_eligible === false;
   const isLegacyChallenge = !!own?.challenge_nonce && own.challenge_mode !== "pin6";
+  useEffect(() => {
+    if (!own?.expires_at) return;
+    const t = setInterval(() => setNowSec(Date.now() / 1000), 1000);
+    return () => clearInterval(t);
+  }, [own?.expires_at]);
   useEffect(() => {
     setInput("");
     setError("");
@@ -433,6 +452,7 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
       setInput("");
       setSubmittedAttempt(null);
       setError(`验证码错误（还可重试 ${left} 次）`);
+      requestAnimationFrame(() => pinInputRef.current?.focus());
     }
   }, [left, rejected?.seq]);
   useEffect(() => {
@@ -445,6 +465,7 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
       setSubmittedAttempt(null);
       setInput("");
       setError(`验证码错误（还可重试 ${3 - submittedAttempt} 次）`);
+      requestAnimationFrame(() => pinInputRef.current?.focus());
     }
   }, [own, submittedAttempt]);
   const submitCode = async (digits: string) => {
@@ -513,7 +534,9 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
     st.pinRejected.attemptsLeft === 0;
   const title = needsManual ? "等待批准" : "正在加入…";
   const expiresAt = own?.expires_at ?? (sameRequest ? previous?.expires_at : undefined);
-  const expired = expiresAt !== undefined && expiresAt <= Date.now() / 1000;
+  const secondsLeft = expiresAt !== undefined ? Math.max(0, Math.round(expiresAt - nowSec)) : 0;
+  const countdownText = expiresAt !== undefined ? `${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}` : "";
+  const expired = expiresAt !== undefined && expiresAt <= nowSec;
   const recovery = resolveEnrollRecovery({
     hasOwn: !!own,
     samePreviousRequest: sameRequest,
@@ -542,14 +565,15 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
             }}
           >
             <input
+              ref={pinInputRef}
               aria-label="6 位验证码"
               className="input h-11 w-full text-center font-mono text-2xl tracking-[0.3em]"
               type="text"
               inputMode="numeric"
               pattern="[0-9]*"
-              autoComplete="one-time-code"
+              autoComplete="off"
+              autoFocus
               placeholder="000000"
-              maxLength={6}
               value={input}
               disabled={busy || submittedAttempt !== null}
               onChange={(e) => void change(e.target.value)}
@@ -568,14 +592,17 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
                 <Spinner className="h-3 w-3" />
                 等待已登录设备生成验证码
               </span>
-              <button
-                type="button"
-                className="text-action"
-                disabled={refreshing}
-                onClick={() => void manualRefresh()}
-              >
-                {refreshing ? "刷新中…" : "刷新"}
-              </button>
+              <span className="flex items-center gap-2">
+                {countdownText && <span className="tabular-nums">{countdownText}</span>}
+                <button
+                  type="button"
+                  className="text-action"
+                  disabled={refreshing}
+                  onClick={() => void manualRefresh()}
+                >
+                  {refreshing ? "刷新中…" : "刷新"}
+                </button>
+              </span>
             </div>
           )}
         </>

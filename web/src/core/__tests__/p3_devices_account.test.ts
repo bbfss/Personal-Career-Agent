@@ -210,14 +210,15 @@ it("uses the desktop connector's verified status, local PKCE start and fleet app
   expect(call.mock.calls.some(([url]) => url.endsWith("/id/approve"))).toBe(true);
 });
 
-it("signs policy changes and resolves a browser challenge after verifying the requesting device", async () => {
+it("auto-approves auto_eligible logins even on legacy require_approval=true logs and verifies PIN for manual requests", async () => {
   const { generateKey, loadIdentity, hex, sha, json, sign, b64, verify } = await import("../tunnel/crypto");
   const { signEntry, computePin6Tag, pin6SigParts } = await import("../tunnel/fleet");
   const { DOMAIN_CHALLENGE, DOMAIN_DENY, DOMAIN_REJECT_PIN } = await import("../cp-types");
-  const { denyEnrollRequest, issueEnrollPinChallenge, resumeEnrollPinChallenge, setRequireApproval } = await import("../account");
+  const { denyEnrollRequest, issueEnrollPinChallenge, resumeEnrollPinChallenge } = await import("../account");
   const account = "policy-pin-flow",
     owner = await loadIdentity(account),
-    candidate = await generateKey("Ed25519");
+    candidate = await generateKey("Ed25519"),
+    autoCandidate = await generateKey("Ed25519");
   const genesis = await signEntry(
     {
       v: 1,
@@ -228,7 +229,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
       subject: { kind: "client", label: "owner", platform: "web", public_key: owner.pub },
       scopes: ["read", "operate"],
       targets: "*",
-      policy: { require_approval: false },
+      policy: { require_approval: true },
       ts: 1,
       signer: owner.pub,
     },
@@ -277,8 +278,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     return {};
   });
   await refreshDirectory();
-  expect(getAccountState().requireApproval).toBe(false);
-  // Request with auto_eligible: false MUST NOT be auto-approved even when requireApproval is false
+  // Request with auto_eligible: false MUST NOT be auto-approved
   requests.push({
     id: "blocked-auto",
     account_id: account,
@@ -298,8 +298,26 @@ it("signs policy changes and resolves a browser challenge after verifying the re
   expect(requests).toHaveLength(1);
   await denyEnrollRequest("blocked-auto");
   expect(deniedCalls).toBe(1);
-  await setRequireApproval(true);
-  expect(getAccountState().requireApproval).toBe(true);
+  // Request with auto_eligible: true MUST auto-approve even when legacy genesis had require_approval: true
+  requests.push({
+    id: "legacy-auto",
+    account_id: account,
+    kind: "client",
+    public_key: autoCandidate.pub,
+    endpoint_fp: "",
+    name: "auto-browser",
+    platform: "web",
+    head_seq: 0,
+    head_hash: hash,
+    auto_eligible: true,
+    created_at: 1,
+    status: "pending",
+    expires_at: Date.now() / 1000 + 300,
+  });
+  await refreshDirectory();
+  await refreshDirectory();
+  expect(requests).toHaveLength(0);
+  expect(getAccountState().members.some((m) => m.public_key === autoCandidate.pub)).toBe(true);
   const r: (typeof requests)[number] = {
     id: "pin-flow",
     account_id: account,
@@ -310,6 +328,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     platform: "web",
     head_seq: 1,
     head_hash: hash,
+    auto_eligible: false,
     supports_pin6: true,
     created_at: 1,
     status: "pending",
@@ -679,7 +698,7 @@ it("reuses, extends and revalidates signed history including servers that ignore
     return history.shift();
   });
   for (let i = 0; i < 5; i++) await refreshDirectory();
-  expect(getAccountState()).toMatchObject({ requireApproval: false, fleetHead: { seq: 1, hash: policyHash } });
+  expect(getAccountState()).toMatchObject({ fleetHead: { seq: 1, hash: policyHash } });
   await expect(refreshDirectory()).rejects.toThrow(/fork/i);
   expect(reads).toEqual(["-1", "0", "0", "1", "1", "-1", "1", "-1"]);
 });
